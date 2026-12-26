@@ -479,3 +479,760 @@ for (const mention of [
     assert.equal(await page.locator("body").evaluate((node) => node.innerHTML), original);
   });
 }
+
+// --- v4.98.0 P0 regressions: sidebar role="group" caption DOM, route whitelist,
+// heading whitelist / detail-route protection. Synthetic fixtures only. ---
+
+test("v4.98 sidebar role=group captions translate only through their own aria-labelledby heading", { timeout: 30000 }, async (t) => {
+  const { page, setEnabled } = await fixture(t, `
+    <nav aria-label="Main">
+      <div role="group" aria-labelledby=":r0:" id="sidebar-group">
+        <div id=":r0:"><span id="caption-colon">Observability</span></div>
+        <ul><li><a id="sidebar-traces" href="/project/fixture/traces">Traces</a></li></ul>
+      </div>
+      <div role="group" aria-labelledby="«r1»" id="second-group">
+        <div id="«r1»"><span id="caption-guillemet">Evaluation</span></div>
+      </div>
+      <div role="group" aria-labelledby="heading:plain" id="plain-id-group">
+        <div id="heading:plain"><span id="caption-plain">Settings</span></div>
+      </div>
+    </nav>
+    <main>
+      <p><span id="user-body-caption">Observability</span></p>
+      <div><div><span id="user-nested-caption">Evaluation</span></div></div>
+      <div role="group" id="mismatched-group" aria-labelledby=":r0:">
+        <div id="wrong-heading"><span id="mismatched-caption">Evaluation</span></div>
+      </div>
+      <div role="group" id="no-labelledby-group">
+        <div id="unreferenced-heading"><span id="unreferenced-caption">Observability</span></div>
+      </div>
+      <div role="group" id="empty-labelledby-group" aria-labelledby="">
+        <div id="empty-ref-heading"><span id="empty-ref-caption">Settings</span></div>
+      </div>
+      <div role="group" id="multi-idref-group" aria-labelledby="multi-heading multi-extra">
+        <div id="multi-heading"><span id="multi-idref-caption">Observability</span></div>
+      </div>
+      <div role="group" id="wrong-parent-group" aria-labelledby="nested-heading">
+        <div><div id="nested-heading"><span id="wrong-parent-caption">Evaluation</span></div></div>
+      </div>
+      <span id="user-attrs" title="Settings" aria-label="Settings">Settings</span>
+      <div role="group" id="user-attrs-group" aria-labelledby="missing-heading">
+        <div id="attr-heading"><span id="attr-caption" title="Settings" aria-label="Settings">Settings</span></div>
+      </div>
+      <button id="real-button" title="Settings">Refresh</button>
+    </main>`);
+  await setEnabled(true);
+  await expect(page.locator("#caption-colon")).toHaveText("可观测性");
+  await expect(page.locator("#caption-guillemet")).toHaveText("评估");
+  await expect(page.locator("#caption-plain")).toHaveText("设置");
+  await expect(page.locator("#sidebar-traces")).toHaveText("调用链");
+  // A real UI control (and its UI title) still translates.
+  await expect(page.locator("#real-button")).toHaveText("刷新");
+  await expect(page.locator("#real-button")).toHaveAttribute("title", "设置");
+  // User body text, mismatched / unlabelled / multi-idref / wrong-parent groups and user attributes stay English.
+  for (const [id, text] of [
+    ["user-body-caption", "Observability"], ["user-nested-caption", "Evaluation"],
+    ["mismatched-caption", "Evaluation"], ["unreferenced-caption", "Observability"],
+    ["empty-ref-caption", "Settings"], ["multi-idref-caption", "Observability"],
+    ["wrong-parent-caption", "Evaluation"], ["user-attrs", "Settings"], ["attr-caption", "Settings"],
+  ]) await expect(page.locator("#" + id)).toHaveText(text);
+  for (const id of ["user-attrs", "attr-caption"]) {
+    await expect(page.locator("#" + id)).toHaveAttribute("title", "Settings");
+    await expect(page.locator("#" + id)).toHaveAttribute("aria-label", "Settings");
+  }
+  // React can mount the sidebar after activation: a later-inserted group still translates.
+  await page.locator("nav").evaluate((nav) => nav.insertAdjacentHTML("beforeend", '<div role="group" aria-labelledby="dyn:1"><div id="dyn:1"><span id="dynamic-caption">Evaluation</span></div></div>'));
+  await expect(page.locator("#dynamic-caption")).toHaveText("评估");
+  await setEnabled(false);
+  await expect(page.locator("#caption-colon")).toHaveText("Observability");
+  await expect(page.locator("#caption-guillemet")).toHaveText("Evaluation");
+  await expect(page.locator("#caption-plain")).toHaveText("Settings");
+  await expect(page.locator("#dynamic-caption")).toHaveText("Evaluation");
+  await expect(page.locator("#real-button")).toHaveText("Refresh");
+  await expect(page.locator("#real-button")).toHaveAttribute("title", "Settings");
+});
+
+test("v4.98 static route links translate while entity detail, unknown and retired paths stay English", { timeout: 30000 }, async (t) => {
+  // Label text is an existing dictionary word, chosen only so the href whitelist is observable.
+  const allowedLinks = [
+    ["home", "/project/fixture", "Home", "首页"],
+    ["dashboards", "/project/fixture/dashboards", "Dashboards", "仪表盘"],
+    ["dashboards-new", "/project/fixture/dashboards/new", "Dashboards", "仪表盘"],
+    ["traces", "/project/fixture/traces", "Traces", "调用链"],
+    ["sessions", "/project/fixture/sessions", "Sessions", "会话"],
+    ["users", "/project/fixture/users", "Users", "用户"],
+    ["topics", "/project/fixture/topics", "Overview", "概览"],
+    ["alerts", "/project/fixture/alerts", "Alerts", "告警"],
+    ["alerts-new", "/project/fixture/alerts/new", "Alerts", "告警"],
+    ["skills", "/project/fixture/skills", "Evaluation", "评估"],
+    ["skills-new", "/project/fixture/skills/new", "Save", "保存"],
+    ["prompts", "/project/fixture/prompts", "Prompts", "提示词"],
+    ["prompts-new", "/project/fixture/prompts/new", "Prompts", "提示词"],
+    ["playground", "/project/fixture/playground", "Playground", "试验场"],
+    ["scores", "/project/fixture/scores", "Scores", "评分"],
+    ["scores-analytics", "/project/fixture/scores/analytics", "Scores", "评分"],
+    ["evaluators", "/project/fixture/evals", "Evaluators", "评估器"],
+    ["evaluators-new", "/project/fixture/evals/new", "Evaluators", "评估器"],
+    ["evaluators-legacy", "/project/fixture/evals/legacy", "Evaluators", "评估器"],
+    ["evaluators-legacy-new", "/project/fixture/evals/legacy/new", "Evaluators", "评估器"],
+    ["eval-configs", "/project/fixture/evals/configs", "Evaluation", "评估"],
+    ["eval-templates-new", "/project/fixture/evals/templates/new", "Evaluation", "评估"],
+    ["eval-v2", "/project/fixture/evals/v2", "Evaluators", "评估器"],
+    ["eval-v2-rules", "/project/fixture/evals/v2/rules", "Evaluation", "评估"],
+    ["eval-rules", "/project/fixture/evals/rules", "Evaluation", "评估"],
+    ["eval-default-model", "/project/fixture/evals/default-model", "Evaluation", "评估"],
+    ["eval-remap", "/project/fixture/evals/remap", "Evaluation", "评估"],
+    ["annotation-queues", "/project/fixture/annotation-queues", "Annotation Queues", "人工标注队列"],
+    ["datasets", "/project/fixture/datasets", "Datasets", "数据集"],
+    ["experiments", "/project/fixture/experiments", "Experiments", "实验"],
+    ["experiments-results", "/project/fixture/experiments/results", "Experiments", "实验"],
+    ["automations", "/project/fixture/automations", "Settings", "设置"],
+    ["widgets", "/project/fixture/widgets", "Overview", "概览"],
+    ["project-setup", "/project/fixture/setup", "Settings", "设置"],
+    ["observations-new", "/project/fixture/observations/new", "Observations", "观测记录"],
+    ["settings", "/project/fixture/settings", "Settings", "设置"],
+    ["settings-api-keys", "/project/fixture/settings/api-keys", "API Keys", "API 密钥"],
+    ["settings-developer-tools", "/project/fixture/settings/developer-tools", "Models", "模型"],
+    ["settings-llm-connections", "/project/fixture/settings/llm-connections", "LLM Connections", "模型连接"],
+    ["settings-models", "/project/fixture/settings/models", "Models", "模型"],
+    ["settings-protected-labels", "/project/fixture/settings/protected-prompt-labels", "Prompts", "提示词"],
+    ["settings-scores", "/project/fixture/settings/scores", "Scores", "评分"],
+    ["settings-members", "/project/fixture/settings/members", "Members", "成员"],
+    ["settings-groups", "/project/fixture/settings/groups", "Members", "成员"],
+    ["settings-integrations", "/project/fixture/settings/integrations", "Integrations", "集成"],
+    ["settings-integration-posthog", "/project/fixture/settings/integrations/posthog", "Integrations", "集成"],
+    ["settings-integration-web-callouts", "/project/fixture/settings/integrations/web-callouts", "Settings", "设置"],
+    ["settings-exports", "/project/fixture/settings/exports", "Export", "导出"],
+    ["settings-batch-actions", "/project/fixture/settings/batch-actions", "Actions", "操作"],
+    ["settings-audit-logs", "/project/fixture/settings/audit-logs", "Settings", "设置"],
+    ["settings-halo-automations", "/project/fixture/settings/halo-automations", "Settings", "设置"],
+    ["settings-notifications", "/project/fixture/settings/notifications", "Settings", "设置"],
+    ["settings-billing", "/project/fixture/settings/billing", "Billing", "账单"],
+    ["settings-organization", "/project/fixture/settings/organization", "Organization", "组织"],
+    ["settings-v4-migration", "/project/fixture/settings/v4-migration", "Settings", "设置"],
+    ["organization", "/organization/fixture", "Projects", "项目"],
+    ["organization-setup", "/organization/fixture/setup", "Settings", "设置"],
+    ["organization-settings", "/organization/fixture/settings", "Settings", "设置"],
+    ["organization-settings-feature-previews", "/organization/fixture/settings/feature-previews", "Settings", "设置"],
+    ["organization-settings-api-keys", "/organization/fixture/settings/api-keys", "API Keys", "API 密钥"],
+    ["organization-settings-llm-connections", "/organization/fixture/settings/llm-connections", "LLM Connections", "模型连接"],
+    ["organization-settings-models", "/organization/fixture/settings/models", "Models", "模型"],
+    ["organization-settings-members", "/organization/fixture/settings/members", "Members", "成员"],
+    ["organization-settings-groups", "/organization/fixture/settings/groups", "Settings", "设置"],
+    ["organization-settings-audit-logs", "/organization/fixture/settings/audit-logs", "Settings", "设置"],
+    ["organization-settings-usage", "/organization/fixture/settings/usage", "Usage", "用量"],
+    ["organization-settings-billing", "/organization/fixture/settings/billing", "Billing", "账单"],
+    ["organization-settings-sso", "/organization/fixture/settings/sso", "Settings", "设置"],
+    ["organization-settings-projects", "/organization/fixture/settings/projects", "Projects", "项目"],
+    ["organization-settings-v4-migration", "/organization/fixture/settings/v4-migration", "Settings", "设置"],
+    ["gateway", "/organization/fixture/ai-gateway", "Overview", "概览"],
+    ["gateway-models", "/organization/fixture/ai-gateway/models", "Models", "模型"],
+    ["gateway-budgets", "/organization/fixture/ai-gateway/budgets", "Usage", "用量"],
+    ["gateway-guardrails", "/organization/fixture/ai-gateway/guardrails", "Evaluation", "评估"],
+    ["gateway-api-keys", "/organization/fixture/ai-gateway/api-keys", "API Keys", "API 密钥"],
+    ["v4-migration", "/v4-migration", "Overview", "概览"],
+    ["account-settings", "/account/settings", "Settings", "设置"],
+    ["background-migrations", "/background-migrations", "Settings", "设置"],
+    ["setup", "/setup", "Settings", "设置"],
+    ["sign-in", "/auth/sign-in", "Sign in", "登录"],
+  ];
+  // Entity links point at user data even when their visible text is a UI word.
+  const blockedLinks = [
+    ["entity-traces", "/project/fixture/traces/trace-1"],
+    ["entity-datasets", "/project/fixture/datasets/ds-1"],
+    ["entity-sessions", "/project/fixture/sessions/s-1"],
+    ["entity-observations", "/project/fixture/observations/o-1"],
+    ["entity-experiments", "/project/fixture/experiments/e-1"],
+    ["entity-prompts-folder", "/project/fixture/prompts/folder/1"],
+    ["entity-prompts-metrics", "/project/fixture/prompts/metrics"],
+    ["entity-prompts-detail", "/project/fixture/prompts/prompt-detail"],
+    ["entity-skills", "/project/fixture/skills/save"],
+    ["entity-evals", "/project/fixture/evals/save"],
+    ["entity-evals-legacy", "/project/fixture/evals/legacy/save"],
+    ["entity-evals-v2", "/project/fixture/evals/v2/save"],
+    ["entity-evals-configs", "/project/fixture/evals/configs/save"],
+    ["entity-evals-templates", "/project/fixture/evals/templates/save"],
+    ["entity-annotation-queues", "/project/fixture/annotation-queues/save"],
+    ["entity-dashboards", "/project/fixture/dashboards/save"],
+    ["entity-alerts", "/project/fixture/alerts/save"],
+    ["entity-alerts-edit", "/project/fixture/alerts/save/edit"],
+    ["entity-users", "/project/fixture/users/save"],
+    ["entity-widgets", "/project/fixture/widgets/save"],
+    ["entity-settings-model", "/project/fixture/settings/models/save"],
+    ["entity-org-settings-model", "/organization/fixture/settings/models/save"],
+    ["unknown-project-page", "/project/fixture/unknown"],
+    ["retired-project-metrics", "/project/fixture/metrics"],
+    ["retired-settings-slug", "/project/fixture/settings/general"],
+    ["unknown-settings-slug", "/project/fixture/settings/unknown"],
+    ["unknown-integration", "/project/fixture/settings/integrations/other"],
+    ["unknown-org-settings-slug", "/organization/fixture/settings/unknown"],
+    ["unknown-gateway-page", "/organization/fixture/ai-gateway/models/save"],
+    ["unknown-auth-depth", "/auth/sign-in/extra"],
+  ];
+  const allowedHTML = allowedLinks.map(([id, href, label]) => '<a id="' + id + '" href="' + href + '">' + label + '</a>').join("");
+  const blockedHTML = blockedLinks.map(([id, href]) => '<a id="' + id + '" href="' + href + '" title="Settings" aria-label="Settings">Save</a>').join("");
+  const { page, setEnabled } = await fixture(t,
+    '<nav id="allowed-links">' + allowedHTML + '</nav>' +
+    '<nav id="allowed-attrs"><a id="allowed-with-attrs" href="/project/fixture/topics" title="Settings" aria-label="Settings">Overview</a></nav>' +
+    '<nav id="blocked-links">' + blockedHTML + '</nav>');
+  await setEnabled(true);
+  await expect(page.locator("#allowed-with-attrs")).toHaveText("概览");
+  await expect(page.locator("#allowed-with-attrs")).toHaveAttribute("title", "设置");
+  await expect(page.locator("#allowed-with-attrs")).toHaveAttribute("aria-label", "设置");
+  for (const [id, , , expected] of allowedLinks) await expect(page.locator("#" + id)).toHaveText(expected);
+  for (const [id] of blockedLinks) {
+    await expect(page.locator("#" + id)).toHaveText("Save");
+    await expect(page.locator("#" + id)).toHaveAttribute("title", "Settings");
+    await expect(page.locator("#" + id)).toHaveAttribute("aria-label", "Settings");
+  }
+  await setEnabled(false);
+  for (const [id, , label] of allowedLinks) await expect(page.locator("#" + id)).toHaveText(label);
+  await expect(page.locator("#allowed-with-attrs")).toHaveText("Overview");
+  await expect(page.locator("#allowed-with-attrs")).toHaveAttribute("title", "Settings");
+});
+
+const v498DetailPages = [
+  "/project/fixture/skills/save",
+  "/project/fixture/evals/save",
+  "/project/fixture/evals/legacy/save",
+  "/project/fixture/evals/v2/save",
+  "/project/fixture/evals/configs/save",
+  "/project/fixture/evals/templates/save",
+  "/project/fixture/settings/models/save",
+  "/organization/fixture/settings/models/save",
+  "/project/fixture/annotation-queues/save",
+  "/project/fixture/dashboards/save",
+  "/project/fixture/alerts/save",
+  "/project/fixture/alerts/save/edit",
+  "/project/fixture/users/save",
+  "/project/fixture/widgets/save",
+  "/project/fixture/traces/trace-123",
+  "/project/fixture/prompts/prompt-123",
+  "/project/fixture/datasets/dataset-123",
+  "/project/fixture/sessions/session-123",
+  "/project/fixture/observations/observation-123",
+  "/project/fixture/experiments/experiment-123",
+];
+for (const detail of v498DetailPages) {
+  test(`v4.98 detail route ${detail} keeps user headings, entity links and attributes English`, { timeout: 30000 }, async (t) => {
+    const { page, setEnabled } = await fixture(t, `
+      <aside><nav><a id="nav-traces" href="/project/fixture/traces">Traces</a><a id="nav-prompts" href="/project/fixture/prompts">Prompts</a></nav></aside>
+      <main>
+        <nav aria-label="Breadcrumb"><a id="breadcrumb-list" href="/project/fixture/traces">Traces</a><span id="breadcrumb-user" aria-current="page" title="Settings" aria-label="Settings">Settings</span></nav>
+        <h1 id="entity-title" title="Settings" aria-label="Settings">Settings</h1>
+        <h2 id="entity-heading" title="Save" aria-label="Save">Save</h2>
+        <h3 id="entity-section" title="Evaluation" aria-label="Evaluation">Evaluation</h3>
+        <a id="entity-link" href="/project/fixture/skills/save" title="Settings" aria-label="Settings">Settings</a>
+        <a id="related-entity-link" href="/project/fixture/settings/models/other" title="Save">Save</a>
+        <dl><dt>Name</dt><dd id="user-value">Save</dd></dl>
+        <div role="tablist"><button role="tab" id="details-tab">Details</button><button role="tab" id="settings-tab" aria-label="Settings">Settings</button></div>
+        <button id="save-button" title="Save" aria-label="Save">Save</button>
+        <input id="search" placeholder="Search...">
+      </main>`, { url: `https://cloud.langfuse.com${detail}` });
+    const protectedNodes = "#entity-title, #entity-heading, #entity-section, #breadcrumb-user, #entity-link, #related-entity-link, #user-value";
+    const snapshot = () => page.locator(protectedNodes).evaluateAll((nodes) => nodes.map((node) => node.outerHTML));
+    const before = await snapshot();
+    await setEnabled(true);
+    await expect(page.locator("#nav-traces")).toHaveText("调用链");
+    await expect(page.locator("#nav-prompts")).toHaveText("提示词");
+    await expect(page.locator("#details-tab")).toHaveText("详情");
+    await expect(page.locator("#settings-tab")).toHaveText("设置");
+    await expect(page.locator("#settings-tab")).toHaveAttribute("aria-label", "设置");
+    await expect(page.locator("#save-button")).toHaveText("保存");
+    await expect(page.locator("#save-button")).toHaveAttribute("title", "保存");
+    await expect(page.locator("#save-button")).toHaveAttribute("aria-label", "保存");
+    await expect(page.locator("#search")).toHaveAttribute("placeholder", "搜索…");
+    assert.deepEqual(await snapshot(), before, "User-named headings, breadcrumb text, entity links and their attributes must stay English");
+    await setEnabled(false);
+    await expect(page.locator("#save-button")).toHaveText("Save");
+    await expect(page.locator("#save-button")).toHaveAttribute("title", "Save");
+    assert.deepEqual(await snapshot(), before);
+  });
+}
+
+const v498FixedSubpages = [
+  { path: "/project/fixture/evals/new", heading: "Evaluators", expected: "评估器" },
+  { path: "/project/fixture/evals/legacy", heading: "Evaluators", expected: "评估器" },
+  { path: "/project/fixture/evals/legacy/new", heading: "Evaluators", expected: "评估器" },
+  { path: "/project/fixture/evals/configs", heading: "Evaluators", expected: "评估器" },
+  { path: "/project/fixture/evals/configs/new", heading: "Evaluators", expected: "评估器" },
+  { path: "/project/fixture/evals/templates", heading: "Evaluators", expected: "评估器" },
+  { path: "/project/fixture/evals/templates/new", heading: "Evaluators", expected: "评估器" },
+  { path: "/project/fixture/evals/v2", heading: "Evaluators", expected: "评估器" },
+  { path: "/project/fixture/evals/v2/new", heading: "Evaluators", expected: "评估器" },
+  { path: "/project/fixture/evals/v2/rules", heading: "Evaluation", expected: "评估" },
+  { path: "/project/fixture/evals/rules", heading: "Evaluation", expected: "评估" },
+  { path: "/project/fixture/evals/default-model", heading: "Evaluation", expected: "评估" },
+  { path: "/project/fixture/evals/remap", heading: "Evaluation", expected: "评估" },
+  { path: "/project/fixture/experiments/results", heading: "Experiments", expected: "实验" },
+  { path: "/project/fixture/dashboards/new", heading: "Dashboards", expected: "仪表盘" },
+  { path: "/project/fixture/alerts/new", heading: "Alerts", expected: "告警" },
+  { path: "/project/fixture/skills/new", heading: "Evaluation", expected: "评估" },
+  { path: "/project/fixture/observations/new", heading: "Observations", expected: "观测记录" },
+  { path: "/project/fixture/prompts/new", heading: "Prompts", expected: "提示词" },
+  { path: "/project/fixture/scores/analytics", heading: "Scores", expected: "评分" },
+];
+for (const subpage of v498FixedSubpages) {
+  test(`v4.98 fixed sub-page ${subpage.path} still translates its static heading`, { timeout: 30000 }, async (t) => {
+    const { page, setEnabled } = await fixture(t, `<main><h1 id="page-heading">${subpage.heading}</h1><button id="save">Save</button></main>`, { url: `https://cloud.langfuse.com${subpage.path}` });
+    await setEnabled(true);
+    await expect(page.locator("#page-heading")).toHaveText(subpage.expected);
+    await expect(page.locator("#save")).toHaveText("保存");
+  });
+}
+
+for (const top of [
+  { path: "/v4-migration", heading: "Settings", expected: "设置" },
+  { path: "/account/settings", heading: "Email", expected: "邮箱" },
+  { path: "/background-migrations", heading: "Settings", expected: "设置" },
+]) {
+  test(`v4.98 top-level ${top.path} is recognized and translates known UI`, { timeout: 30000 }, async (t) => {
+    const { page, popup, setEnabled } = await fixture(t, `<nav><a id="settings-link" href="/account/settings">Settings</a><a id="migration-link" href="/v4-migration">Overview</a></nav><main><h1 id="page-heading">${top.heading}</h1><button id="save">Save</button><input id="search" placeholder="Search..."></main>`,
+      { url: `https://cloud.langfuse.com${top.path}`, title: "Langfuse" });
+    await setEnabled(true);
+    await expect(popup.getByRole("status")).toHaveText("中文已启用。");
+    await expect(page.locator("#page-heading")).toHaveText(top.expected);
+    await expect(page.locator("#save")).toHaveText("保存");
+    await expect(page.locator("#search")).toHaveAttribute("placeholder", "搜索…");
+    await expect(page.locator("#settings-link")).toHaveText("设置");
+    await expect(page.locator("#migration-link")).toHaveText("概览");
+  });
+}
+
+test("v4-migration path on an unrelated site stays unrecognized and unchanged", { timeout: 30000 }, async (t) => {
+  const { page, popup, setEnabled } = await fixture(t, '<nav><a href="/project/fixture/traces">Traces</a></nav><main><h1>Migration status</h1><button id="save">Save</button><input id="search" placeholder="Search..."></main>',
+    { url: "https://notes.example.test/v4-migration", title: "Migration notes" });
+  const original = await page.locator("body").evaluate((node) => node.innerHTML);
+  await setEnabled(true);
+  await expect(popup.getByRole("status")).toHaveText("当前页面未识别为 Langfuse。");
+  assert.equal(await page.locator("body").evaluate((node) => node.innerHTML), original);
+});
+
+// --- Merged-dictionary acceptance (4.98 dictionary merged; 295 audited heading
+// additions are in extension/translate.js headings Set). Synthetic fixtures only. ---
+
+test("merged dictionary: v4.98 sidebar groups and new navigation labels translate; user copy stays English", { timeout: 30000 }, async (t) => {
+  const { page, setEnabled } = await fixture(t, `
+    <nav aria-label="Main">
+      <div role="group" aria-labelledby="grp-observability" id="group-observability">
+        <div id="grp-observability"><span id="group-observability-label">Observability</span></div>
+        <ul><li><a id="nav-traces" href="/project/fixture/traces">Traces</a></li></ul>
+      </div>
+      <div role="group" aria-labelledby="grp-ctx" id="group-context">
+        <div id="grp-ctx"><span id="group-context-label">Context management</span></div>
+        <ul>
+          <li><a id="nav-skills" href="/project/fixture/skills">Skills</a></li>
+          <li><a id="nav-prompts" href="/project/fixture/prompts">Prompts</a></li>
+        </ul>
+      </div>
+      <div role="group" aria-labelledby="grp-eval" id="group-evaluation">
+        <div id="grp-eval"><span id="group-evaluation-label">Evaluation</span></div>
+        <ul>
+          <li><a id="nav-topics" href="/project/fixture/topics">Topics</a></li>
+          <li><a id="nav-human-annotation" href="/project/fixture/annotation-queues">Human annotation</a></li>
+          <li><a id="nav-upgrade-plan" href="/project/fixture/settings/billing">Upgrade plan</a></li>
+        </ul>
+      </div>
+      <div role="group" aria-labelledby="grp-gateway" id="group-gateway">
+        <div id="grp-gateway"><span id="group-gateway-label">AI Gateway</span></div>
+        <ul>
+          <li><a id="nav-gateway-root" href="/organization/fixture/ai-gateway">AI Gateway</a></li>
+          <li><a id="nav-gateway-models" href="/organization/fixture/ai-gateway/models">Connections &amp; Models</a></li>
+          <li><a id="nav-gateway-keys" href="/organization/fixture/ai-gateway/api-keys">Gateway keys</a></li>
+          <li><a id="nav-gateway-budgets" href="/organization/fixture/ai-gateway/budgets">Budgets</a></li>
+          <li><a id="nav-gateway-guardrails" href="/organization/fixture/ai-gateway/guardrails">Guardrails</a></li>
+        </ul>
+      </div>
+      <div role="group" aria-labelledby="grp-infra" id="group-infrastructure">
+        <div id="grp-infra"><span id="group-infrastructure-label">Infrastructure</span></div>
+        <ul><li><a id="nav-settings" href="/project/fixture/settings">Settings</a></li></ul>
+      </div>
+    </nav>
+    <main>
+      <p><span id="user-context-management">Context management</span></p>
+      <p><span id="user-infrastructure">Infrastructure</span></p>
+      <p><span id="user-ai-gateway">AI Gateway</span></p>
+      <p><span id="user-topics">Topics</span></p>
+      <p><span id="user-skills">Skills</span></p>
+      <p><span id="user-human-annotation">Human annotation</span></p>
+      <p><span id="user-upgrade-plan">Upgrade plan</span></p>
+    </main>`);
+  await setEnabled(true);
+  await expect(page.locator("#group-observability-label")).toHaveText("可观测性");
+  await expect(page.locator("#group-context-label")).toHaveText("上下文管理");
+  await expect(page.locator("#group-evaluation-label")).toHaveText("评估");
+  await expect(page.locator("#group-gateway-label")).toHaveText("AI 网关");
+  await expect(page.locator("#group-infrastructure-label")).toHaveText("基础设施");
+  // New top-level / settings navigation labels (routes whitelist + merged dictionary).
+  await expect(page.locator("#nav-traces")).toHaveText("调用链");
+  await expect(page.locator("#nav-topics")).toHaveText("主题");
+  await expect(page.locator("#nav-skills")).toHaveText("技能");
+  await expect(page.locator("#nav-prompts")).toHaveText("提示词");
+  await expect(page.locator("#nav-human-annotation")).toHaveText("人工标注");
+  await expect(page.locator("#nav-upgrade-plan")).toHaveText("升级套餐");
+  await expect(page.locator("#nav-gateway-root")).toHaveText("AI 网关");
+  await expect(page.locator("#nav-gateway-models")).toHaveText("连接与模型");
+  await expect(page.locator("#nav-gateway-keys")).toHaveText("网关密钥");
+  await expect(page.locator("#nav-gateway-budgets")).toHaveText("预算");
+  await expect(page.locator("#nav-gateway-guardrails")).toHaveText("护栏");
+  await expect(page.locator("#nav-settings")).toHaveText("设置");
+  // User body text that happens to equal a dictionary word stays English.
+  for (const [id, text] of [
+    ["user-context-management", "Context management"], ["user-infrastructure", "Infrastructure"],
+    ["user-ai-gateway", "AI Gateway"], ["user-topics", "Topics"], ["user-skills", "Skills"],
+    ["user-human-annotation", "Human annotation"], ["user-upgrade-plan", "Upgrade plan"],
+  ]) await expect(page.locator("#" + id)).toHaveText(text);
+  await setEnabled(false);
+  await expect(page.locator("#group-context-label")).toHaveText("Context management");
+  await expect(page.locator("#group-infrastructure-label")).toHaveText("Infrastructure");
+  await expect(page.locator("#nav-topics")).toHaveText("Topics");
+  await expect(page.locator("#nav-upgrade-plan")).toHaveText("Upgrade plan");
+});
+
+test("merged dictionary: API Keys page translates labels, headers, dialogs and aria labels while user values and cells stay English", { timeout: 30000 }, async (t) => {
+  const { page, setEnabled } = await fixture(t, `
+    <main>
+      <div class="flex items-start justify-between gap-4">
+        <h3 id="api-keys-heading">Project API Keys</h3>
+        <button type="button" id="create-new-api-keys">Create new API keys</button>
+      </div>
+      <div id="api-keys-table">
+        <div class="flex items-center gap-2">
+          <button type="button" id="search-button" aria-label="Search"></button>
+          <input id="api-key-search" type="search" placeholder="Search by name" value="Pricing">
+          <button type="button" id="clear-search-button" aria-label="Clear search"></button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th id="th-name"><div><span title="Name">Name</span></div></th>
+              <th id="th-permissions"><div><span>Permissions</span></div></th>
+              <th id="th-created-by"><div><span>Created By</span></div></th>
+              <th id="th-public-key"><div><span>Public Key</span></div></th>
+              <th id="th-secret-key"><div><span>Secret Key</span></div></th>
+              <th id="th-expiration"><div><span>Expiration</span></div></th>
+              <th id="th-created"><div><span>Created</span></div></th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr id="api-key-row">
+              <td id="cell-name"><span title="Pricing">Pricing</span><button type="button" id="edit-name-action" aria-label="Edit name"></button></td>
+              <td id="cell-permissions"><button type="button" id="permission-pill">Admin</button></td>
+              <td id="cell-created-by"><span>Review &amp; Run</span></td>
+              <td id="cell-public-key">pk-lf-1234</td>
+              <td id="cell-secret-key">sk-lf-…abcd</td>
+              <td id="cell-expiration"><span>No expiration</span></td>
+              <td id="cell-created">2026-12-26</td>
+              <td><button type="button" id="row-actions-button" aria-label="Open actions menu"></button></td>
+            </tr>
+          </tbody>
+        </table>
+        <div role="menu" aria-label="Row actions">
+          <div role="menuitem" id="edit-name-menu-item">Edit name</div>
+          <div role="menuitem" id="delete-key-menu-item">Delete API key</div>
+        </div>
+      </div>
+      <div role="dialog" aria-labelledby="create-key-title" id="create-key-dialog">
+        <h2 id="create-key-title">Create API key</h2>
+        <label for="api-key-name-input" id="api-key-name-label">Name</label>
+        <input id="api-key-name-input" value="Pricing" placeholder="e.g. Production server">
+        <button type="button" id="dialog-cancel">Cancel</button>
+        <button type="button" id="dialog-create">Create API key</button>
+      </div>
+      <div role="dialog" aria-labelledby="edit-key-name-title" id="edit-key-name-dialog">
+        <h2 id="edit-key-name-title">Edit API key name</h2>
+        <label for="edit-api-key-name-input" id="edit-api-key-name-label">Name</label>
+        <input id="edit-api-key-name-input" value="Review &amp; Run">
+        <button type="button" id="edit-name-save">Save</button>
+        <button type="button" id="edit-name-cancel">Cancel</button>
+      </div>
+      <div role="dialog" aria-labelledby="delete-key-title" id="delete-key-dialog">
+        <h2 id="delete-key-title">Delete API key</h2>
+        <p>Are you sure you want to delete this API key? This action cannot be undone.</p>
+        <button type="button" id="delete-cancel">Cancel</button>
+        <button type="button" id="delete-confirm">Permanently delete</button>
+      </div>
+    </main>`, { url: "https://cloud.langfuse.com/project/fixture/settings/api-keys" });
+  await setEnabled(true);
+  // Page title (Header -> h3) and the CreateApiKeyButton.
+  await expect(page.locator("#api-keys-heading")).toHaveText("项目 API 密钥");
+  await expect(page.locator("#create-new-api-keys")).toHaveText("创建 API 密钥");
+  // SearchInput: search/clear aria labels and the placeholder translate; typed/input value is never touched.
+  await expect(page.locator("#search-button")).toHaveAttribute("aria-label", "搜索");
+  await expect(page.locator("#clear-search-button")).toHaveAttribute("aria-label", "清除搜索");
+  await expect(page.locator("#api-key-search")).toHaveAttribute("placeholder", "按名称搜索");
+  await expect(page.locator("#api-key-search")).toHaveValue("Pricing");
+  // Table column headers are <th> controls.
+  await expect(page.locator("#th-name")).toHaveText("名称");
+  await expect(page.locator("#th-permissions")).toHaveText("权限");
+  await expect(page.locator("#th-created-by")).toHaveText("创建者");
+  await expect(page.locator("#th-public-key")).toHaveText("公钥");
+  await expect(page.locator("#th-secret-key")).toHaveText("私钥");
+  await expect(page.locator("#th-expiration")).toHaveText("过期时间");
+  await expect(page.locator("#th-created")).toHaveText("创建时间");
+  // Row actions: IconButton aria labels and menu items translate.
+  await expect(page.locator("#edit-name-action")).toHaveAttribute("aria-label", "编辑名称");
+  await expect(page.locator("#row-actions-button")).toHaveAttribute("aria-label", "打开操作菜单");
+  await expect(page.locator("#edit-name-menu-item")).toHaveText("编辑名称");
+  await expect(page.locator("#delete-key-menu-item")).toHaveText("删除 API 密钥");
+  // User table cells (td) stay English even when the text equals new dictionary words.
+  await expect(page.locator("#cell-name")).toContainText("Pricing");
+  await expect(page.locator("#cell-name > span")).toHaveText("Pricing");
+  await expect(page.locator("#cell-name > span")).toHaveAttribute("title", "Pricing");
+  await expect(page.locator("#cell-created-by")).toHaveText("Review & Run");
+  // A text-bearing button inside td (role name data) stays protected; only icon-only row action buttons translate.
+  await expect(page.locator("#cell-permissions")).toHaveText("Admin");
+  await expect(page.locator("#permission-pill")).toHaveText("Admin");
+  await expect(page.locator("#cell-expiration")).toHaveText("No expiration");
+  await expect(page.locator("#cell-public-key")).toHaveText("pk-lf-1234");
+  // Dialog titles are Radix Dialog.Title -> h2 (headings whitelist + merged dictionary).
+  await expect(page.locator("#create-key-title")).toHaveText("创建 API 密钥");
+  await expect(page.locator("#edit-key-name-title")).toHaveText("编辑 API 密钥名称");
+  await expect(page.locator("#delete-key-title")).toHaveText("删除 API 密钥");
+  // Dialog labels, buttons and placeholders translate; input values stay byte-for-byte.
+  await expect(page.locator("#api-key-name-label")).toHaveText("名称");
+  await expect(page.locator("#api-key-name-input")).toHaveAttribute("placeholder", "例如 Production server");
+  await expect(page.locator("#api-key-name-input")).toHaveValue("Pricing");
+  await expect(page.locator("#dialog-create")).toHaveText("创建 API 密钥");
+  await expect(page.locator("#dialog-cancel")).toHaveText("取消");
+  await expect(page.locator("#edit-api-key-name-label")).toHaveText("名称");
+  await expect(page.locator("#edit-api-key-name-input")).toHaveValue("Review & Run");
+  await expect(page.locator("#edit-name-save")).toHaveText("保存");
+  await expect(page.locator("#edit-name-cancel")).toHaveText("取消");
+  await expect(page.locator("#delete-cancel")).toHaveText("取消");
+  await expect(page.locator("#delete-confirm")).toHaveText("永久删除");
+  await setEnabled(false);
+  await expect(page.locator("#api-keys-heading")).toHaveText("Project API Keys");
+  await expect(page.locator("#api-key-search")).toHaveAttribute("placeholder", "Search by name");
+  await expect(page.locator("#create-key-title")).toHaveText("Create API key");
+  await expect(page.locator("#api-key-name-input")).toHaveValue("Pricing");
+  await expect(page.locator("#edit-name-action")).toHaveAttribute("aria-label", "Edit name");
+  await expect(page.locator("#row-actions-button")).toHaveAttribute("aria-label", "Open actions menu");
+});
+
+test("merged dictionary: Model Definitions settings page translates static headings, table headers and dialogs while model cells and inputs stay English", { timeout: 30000 }, async (t) => {
+  const { page, setEnabled } = await fixture(t, `
+    <main>
+      <div class="flex items-start justify-between gap-4">
+        <h3 id="model-definitions-heading">Model definitions</h3>
+        <p id="model-definitions-description">Model definitions store the prices Langfuse uses to calculate the cost of generations. The match pattern decides which definition applies.</p>
+      </div>
+      <div class="flex items-center gap-2">
+        <button type="button" id="models-search-button" aria-label="Search"></button>
+        <input id="models-search-input" type="search" placeholder="Search models" value="Pricing">
+        <button type="button" id="models-clear-search" aria-label="Clear search"></button>
+      </div>
+      <div role="toolbar">
+        <button type="button" id="test-model-match-button">Test Model Match</button>
+        <button type="button" id="add-model-definition-button">Add Model Definition</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th id="th-model-name"><div><span>Model name</span></div></th>
+            <th id="th-maintainer"><div><span>Maintainer</span></div></th>
+            <th id="th-match-pattern"><div><span>Match Pattern</span></div></th>
+            <th id="th-last-used"><div><span>Last used</span></div></th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr id="model-row">
+            <td id="cell-model-name"><span title="Pricing">Pricing</span></td>
+            <td id="cell-maintainer"><span>Review &amp; Run</span></td>
+            <td id="cell-match-pattern"><span>Create Model</span></td>
+            <td id="cell-last-used"><span>Pricing</span></td>
+            <td><button type="button" id="model-actions-button" aria-label="Open actions menu"></button></td>
+          </tr>
+        </tbody>
+      </table>
+      <div role="menu" aria-label="Row actions">
+        <div role="menuitem" id="edit-model-action">Edit model</div>
+        <div role="menuitem" id="delete-model-action">Delete model</div>
+      </div>
+      <div role="dialog" aria-labelledby="create-model-title" id="create-model-dialog">
+        <h2 id="create-model-title">Create Model</h2>
+        <label for="model-name-input" id="label-model-name">Model Name</label>
+        <input id="model-name-input" value="Review &amp; Run">
+        <label for="model-match-input" id="label-match-pattern">Match pattern</label>
+        <input id="model-match-input" value="^pricing$">
+        <label for="model-prices-input" id="label-prices">Prices</label>
+        <div><span id="usage-type-column">Usage type</span><span id="price-per-unit-column">Price per unit</span></div>
+        <input id="model-price-input" placeholder="Price per unit" value="0.42">
+        <button type="button" id="add-tier-button">Add Custom Pricing Tier</button>
+        <button type="button" id="submit-model-button">Submit</button>
+        <button type="button" id="cancel-model-button">Cancel</button>
+      </div>
+      <div role="dialog" aria-labelledby="test-match-title" id="test-match-dialog">
+        <h2 id="test-match-title">Test Model Match</h2>
+        <div role="group" aria-label="Usage details"><button type="button" id="add-usage-type-button">Add Usage Type</button></div>
+        <button type="button" id="close-test-match">Close</button>
+      </div>
+      <div role="dialog" aria-labelledby="delete-model-title" id="delete-model-dialog">
+        <h2 id="delete-model-title">Delete model?</h2>
+        <button type="button" id="delete-model-cancel">Cancel</button>
+      </div>
+    </main>`, { url: "https://cloud.langfuse.com/project/fixture/settings/models" });
+  const descriptionBefore = await page.locator("#model-definitions-description").evaluate((node) => node.outerHTML);
+  await setEnabled(true);
+  // ModelsSettings: <Header title="Model definitions" /> (h3) and TableCard search/toolbar controls.
+  await expect(page.locator("#model-definitions-heading")).toHaveText("模型定义");
+  assert.equal(await page.locator("#model-definitions-description").evaluate((node) => node.outerHTML), descriptionBefore, "Free-form copy is never scanned");
+  await expect(page.locator("#models-search-button")).toHaveAttribute("aria-label", "搜索");
+  await expect(page.locator("#models-clear-search")).toHaveAttribute("aria-label", "清除搜索");
+  await expect(page.locator("#models-search-input")).toHaveAttribute("placeholder", "搜索模型");
+  await expect(page.locator("#models-search-input")).toHaveValue("Pricing");
+  await expect(page.locator("#test-model-match-button")).toHaveText("测试模型匹配");
+  await expect(page.locator("#add-model-definition-button")).toHaveText("添加模型定义");
+  // ModelDefinitionsTable column headers and row actions.
+  await expect(page.locator("#th-model-name")).toHaveText("模型名称");
+  await expect(page.locator("#th-maintainer")).toHaveText("维护方");
+  await expect(page.locator("#th-match-pattern")).toHaveText("匹配模式");
+  await expect(page.locator("#th-last-used")).toHaveText("最近使用");
+  await expect(page.locator("#model-actions-button")).toHaveAttribute("aria-label", "打开操作菜单");
+  await expect(page.locator("#edit-model-action")).toHaveText("编辑模型");
+  await expect(page.locator("#delete-model-action")).toHaveText("删除模型");
+  // User/model table cells (td) stay English even when they equal new dictionary words.
+  await expect(page.locator("#cell-model-name > span")).toHaveText("Pricing");
+  await expect(page.locator("#cell-model-name > span")).toHaveAttribute("title", "Pricing");
+  await expect(page.locator("#cell-maintainer")).toHaveText("Review & Run");
+  await expect(page.locator("#cell-match-pattern")).toHaveText("Create Model");
+  await expect(page.locator("#cell-last-used")).toHaveText("Pricing");
+  // UpsertModelFormDialog: Radix Dialog.Title h2 plus form labels and price placeholder.
+  await expect(page.locator("#create-model-title")).toHaveText("创建模型");
+  await expect(page.locator("#label-model-name")).toHaveText("模型名称");
+  await expect(page.locator("#model-name-input")).toHaveValue("Review & Run");
+  await expect(page.locator("#label-prices")).toHaveText("价格");
+  await expect(page.locator("#model-price-input")).toHaveAttribute("placeholder", "每单位价格");
+  await expect(page.locator("#model-price-input")).toHaveValue("0.42");
+  await expect(page.locator("#add-tier-button")).toHaveText("添加自定义定价层级");
+  await expect(page.locator("#submit-model-button")).toHaveText("提交");
+  await expect(page.locator("#cancel-model-button")).toHaveText("取消");
+  // TestModelMatchDialog and DeleteModel confirmation titles.
+  await expect(page.locator("#test-match-title")).toHaveText("测试模型匹配");
+  await expect(page.locator("#add-usage-type-button")).toHaveText("添加用量类型");
+  await expect(page.locator("#close-test-match")).toHaveText("关闭");
+  await expect(page.locator("#delete-model-title")).toHaveText("删除模型？");
+  await expect(page.locator("#delete-model-cancel")).toHaveText("取消");
+  await setEnabled(false);
+  await expect(page.locator("#model-definitions-heading")).toHaveText("Model definitions");
+  await expect(page.locator("#create-model-title")).toHaveText("Create Model");
+  await expect(page.locator("#label-prices")).toHaveText("Prices");
+  await expect(page.locator("#model-actions-button")).toHaveAttribute("aria-label", "Open actions menu");
+});
+
+test("merged dictionary: table date-range presets, My Views, Row height and Search controls translate; user text stays English", { timeout: 30000 }, async (t) => {
+  const { page, setEnabled } = await fixture(t, `
+    <main>
+      <div id="date-presets">
+        <button type="button" id="past-hour" aria-pressed="true">Past 1 hour</button>
+        <button type="button" id="past-week">Past 7 days</button>
+        <button type="button" id="past-year">Past 1 year</button>
+      </div>
+      <button type="button" id="my-views-button" title="My Views"><span id="my-views-label">My Views</span></button>
+      <button type="button" id="row-height-button" title="Row height" aria-label="Row height"><svg aria-hidden="true"></svg></button>
+      <button type="button" id="row-height-aria-button" aria-label="Row height"></button>
+      <div class="relative">
+        <button type="button" id="table-search-button" aria-label="Search"></button>
+        <input id="table-search" type="search" placeholder="Search..." value="Past 1 hour">
+      </div>
+      <p><span id="user-past-range">Past 1 hour</span></p>
+      <p><span id="user-saved-view-name">My Views</span></p>
+    </main>`);
+  await setEnabled(true);
+  // DateRangeInput presets are real <button> elements.
+  await expect(page.locator("#past-hour")).toHaveText("过去 1 小时");
+  await expect(page.locator("#past-week")).toHaveText("过去 7 天");
+  await expect(page.locator("#past-year")).toHaveText("过去 1 年");
+  // TableViewPresetsButton (button title + inner span label).
+  await expect(page.locator("#my-views-button")).toHaveAttribute("title", "我的视图");
+  await expect(page.locator("#my-views-label")).toHaveText("我的视图");
+  // Row height controls travel through title / aria-label on buttons.
+  await expect(page.locator("#row-height-button")).toHaveAttribute("title", "行高");
+  await expect(page.locator("#row-height-button")).toHaveAttribute("aria-label", "行高");
+  await expect(page.locator("#row-height-aria-button")).toHaveAttribute("aria-label", "行高");
+  // SearchInput icon button aria-label and the placeholder; the typed value is not touched.
+  await expect(page.locator("#table-search-button")).toHaveAttribute("aria-label", "搜索");
+  await expect(page.locator("#table-search")).toHaveAttribute("placeholder", "搜索…");
+  await expect(page.locator("#table-search")).toHaveValue("Past 1 hour");
+  // User copy equal to the same words stays English.
+  await expect(page.locator("#user-past-range")).toHaveText("Past 1 hour");
+  await expect(page.locator("#user-saved-view-name")).toHaveText("My Views");
+  await setEnabled(false);
+  await expect(page.locator("#past-hour")).toHaveText("Past 1 hour");
+  await expect(page.locator("#past-year")).toHaveText("Past 1 year");
+  await expect(page.locator("#my-views-button")).toHaveAttribute("title", "My Views");
+  await expect(page.locator("#row-height-button")).toHaveAttribute("title", "Row height");
+  await expect(page.locator("#table-search")).toHaveAttribute("placeholder", "Search...");
+});
+
+test("merged dictionary semantics: Next/Previous, First/Last/System and pagination labels translate correctly", { timeout: 30000 }, async (t) => {
+  const { page, setEnabled } = await fixture(t, `
+    <main>
+      <button type="button" id="next">Next</button>
+      <button type="button" id="previous">Previous</button>
+      <button type="button" id="first">First</button>
+      <label id="last">Last</label>
+      <label id="system">System</label>
+      <button type="button" id="next-page-button"><span class="sr-only" id="next-page-sr">Go to next page</span></button>
+      <button type="button" id="next-page-aria-button" aria-label="Go to next page"></button>
+      <button type="button" id="previous-page-button"><span class="sr-only" id="previous-page-sr">Go to previous page</span></button>
+      <button type="button" id="first-page-button"><span class="sr-only" id="first-page-sr">Go to first page</span></button>
+      <button type="button" id="last-page-button"><span class="sr-only" id="last-page-sr">Go to last page</span></button>
+    </main>`);
+  await setEnabled(true);
+  await expect(page.locator("#next")).toHaveText("下一步");
+  await expect(page.locator("#previous")).toHaveText("上一步");
+  await expect(page.locator("#first")).toHaveText("第一个");
+  await expect(page.locator("#last")).toHaveText("最后一个");
+  await expect(page.locator("#system")).toHaveText("系统");
+  // DataTablePagination renders sr-only text inside its page buttons, and keeps aria-labels in Chinese.
+  await expect(page.locator("#next-page-sr")).toHaveText("转到下一页");
+  await expect(page.locator("#next-page-aria-button")).toHaveAttribute("aria-label", "转到下一页");
+  await expect(page.locator("#previous-page-sr")).toHaveText("转到上一页");
+  await expect(page.locator("#first-page-sr")).toHaveText("转到首页");
+  await expect(page.locator("#last-page-sr")).toHaveText("转到末页");
+  await setEnabled(false);
+  await expect(page.locator("#next")).toHaveText("Next");
+  await expect(page.locator("#previous")).toHaveText("Previous");
+  await expect(page.locator("#first")).toHaveText("First");
+  await expect(page.locator("#last")).toHaveText("Last");
+  await expect(page.locator("#system")).toHaveText("System");
+  await expect(page.locator("#next-page-aria-button")).toHaveAttribute("aria-label", "Go to next page");
+});
+
+const v498MergedDetailRoutes = [
+  "/project/fixture/evals/foo",
+  "/project/fixture/skills/foo",
+  "/project/fixture/settings/models/foo",
+];
+for (const detail of v498MergedDetailRoutes) {
+  test(`merged dictionary: detail route ${detail} keeps whitelisted user heading text (Review & Run / Create Model / Pricing / Model configuration / Model definitions) and entity links English`, { timeout: 30000 }, async (t) => {
+    const { page, setEnabled } = await fixture(t, `
+      <main>
+        <h1 id="user-h1" title="Review &amp; Run" aria-label="Review &amp; Run">Review &amp; Run</h1>
+        <h2 id="user-h2" title="Create Model" aria-label="Create Model">Create Model</h2>
+        <h3 id="user-h3" title="Pricing">Pricing</h3>
+        <h3 id="static-model-configuration">Model configuration</h3>
+        <h3 id="static-model-definitions">Model definitions</h3>
+        <a id="entity-link" href="/project/fixture/settings/models/bar" title="Pricing" aria-label="Pricing">Pricing</a>
+        <button type="button" id="save-button" title="Save">Save</button>
+      </main>`, { url: `https://cloud.langfuse.com${detail}` });
+    const protectedNodes = "#user-h1, #user-h2, #user-h3, #static-model-configuration, #static-model-definitions, #entity-link";
+    const snapshot = () => page.locator(protectedNodes).evaluateAll((nodes) => nodes.map((node) => node.outerHTML));
+    const before = await snapshot();
+    await setEnabled(true);
+    await expect(page.locator("#save-button")).toHaveText("保存");
+    await expect(page.locator("#save-button")).toHaveAttribute("title", "保存");
+    assert.deepEqual(await snapshot(), before, "detail routes must keep h1-h3 user heading text and entity links/attributes English even when the words are dictionary entries");
+    await expect(page.locator("#user-h1")).toHaveText("Review & Run");
+    await expect(page.locator("#user-h2")).toHaveText("Create Model");
+    await expect(page.locator("#user-h3")).toHaveText("Pricing");
+    await expect(page.locator("#static-model-configuration")).toHaveText("Model configuration");
+    await expect(page.locator("#static-model-definitions")).toHaveText("Model definitions");
+    await setEnabled(false);
+    await expect(page.locator("#save-button")).toHaveText("Save");
+    assert.deepEqual(await snapshot(), before);
+  });
+}
