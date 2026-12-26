@@ -9,7 +9,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(root, "extension", "manife
 if (manifest.version !== version) {
   throw new Error(`extension/manifest.json version ${manifest.version} does not match package.json version ${version}`);
 }
-const files = ["manifest.json", "popup.html", "popup.css", "popup.js", "dictionary.js", "translate.js"];
+const files = ["manifest.json", "popup.html", "popup.css", "popup.js", "dictionary.js", "translate.js", "autostart.js"];
 const packaged = [...files, "LICENSE", "README.md"];
 const out = path.join(root, "dist", "langfuse-zh-ui");
 fs.rmSync(out, { recursive: true, force: true });

@@ -14,7 +14,10 @@
   // <div id={useId()}> within <div role="group" aria-labelledby={headingId}>.
   // The span selector is only a candidate filter; allowed() additionally
   // verifies the exact DOM relationship before translating (isGroupHeading).
-  const controls = 'button,label,th,[role="columnheader"],[role="tab"],[role="menuitem"],[data-sidebar="group-label"],[role="group"] > div > span,h1,h2,h3';
+  // v4.98.0 Home/curated dashboard cards render template descriptions as <p>
+  // (design-system/DataCard/DataCard.tsx:232 and markdown note paragraphs).
+  // p is only a candidate here; allowed() admits it solely inside curated tiles.
+  const controls = 'button,[role="combobox"],label,th,[role="columnheader"],[role="tab"],[role="menuitem"],[data-sidebar="group-label"],[role="group"] > div > span,p,h1,h2,h3,div.font-mono.truncate';
   const protectedContent = 'script,style,code,pre,[contenteditable]:not([contenteditable="false"]),[translate="no"],[data-no-translate],td,[role="cell"],[role="gridcell"],.cm-editor,.monaco-editor,.prose,.markdown,.react-json-view,.json-view,.font-mono,.whitespace-pre-wrap';
   const excluded = protectedContent + ',textarea,input';
   // Static UI headings only: h1-h3 (and their matching attributes) translate
@@ -25,7 +28,7 @@
     "Sign in to your account", "Create an account", "Reset password", "Organizations", "Projects",
     "Traces", "Observations", "Sessions", "Users", "Scores", "Prompts", "Datasets", "Experiments",
     "Evaluators", "Evaluation", "Dashboards", "Overview", "Settings", "General", "Members",
-    "API Keys", "LLM Connections", "Models", "Integrations", "Profile", "Danger Zone", "Home", "Langfuse Home", "Tracing",
+    "API Keys", "LLM Connections", "Models", "Integrations", "Profile", "Danger Zone", "Home", "Langfuse Home", "Tracing", "Public sharing",
     // v4.98.0 static page titles (ContainerPage headerProps.title or <Page headerProps={{ title }}>):
     // features/projects/ProjectSettingsPage.tsx:384,397 -> Project Settings
     // features/v4-migration/V4MigrationStatusPage.tsx:612 -> Migration status
@@ -226,10 +229,46 @@
     return appRoute && (productTitle || Boolean(document.querySelector('a[href="https://langfuse.com"]')));
   }
 
-  function translate(text) {
+  function translate(text, context) {
     const key = text.trim().replace(/\s+/g, " ");
-    if (!Object.hasOwn(dictionary, key) || dictionary[key] === key) return null;
-    return text.slice(0, text.length - text.trimStart().length) + dictionary[key] + text.slice(text.trimEnd().length);
+    let value = Object.hasOwn(dictionary, key) ? dictionary[key] : null;
+    if (value === null && context && isFilterNoMatch(context)) {
+      const match = /^No filters match "([\s\S]*)"$/.exec(key);
+      if (match) value = "没有匹配“" + match[1] + "”的筛选条件";
+    }
+    // features/search-bar/components/presentation.ts:10 builds the composer
+    // hint from each registry's searchExamples. Keep domain tokens/examples
+    // verbatim and localize only the fixed prefix in the recognized overlay or
+    // a placeholder attribute.
+    if (value === null && context && key.startsWith("Search — e.g. ") &&
+        (isSearchPlaceholder(context) || (context.matches && context.matches("input[placeholder],textarea[placeholder]")))) {
+      value = "搜索 — 例如：" + key.slice("Search — e.g. ".length);
+    }
+    if (value === null) {
+      const windows = /^(\d+) windows?$/.exec(key);
+      if (windows) value = windows[1] + " 个窗口";
+    }
+    if (value === null && context && isPaginationElement(context)) value = translatePaginationText(key);
+    // React renders <span>of {pageCount}</span> as two adjacent text nodes.
+    // After "of " becomes "共 ", append the Chinese counter to its number.
+    if (value === null && context && isPaginationElement(context) && /^\d+$/.test(key) &&
+        /^共\s+\d+$/.test(context.textContent.trim())) value = key + " 页";
+    if (value === null || value === key) return null;
+    return text.slice(0, text.length - text.trimStart().length) + value + text.slice(text.trimEnd().length);
+  }
+
+  // Pagination bars mix static labels with numeric inputs and computed counts.
+  // Only inside [class*="@container/pagination"] do these exact templates apply.
+  function translatePaginationText(key) {
+    if (key === "Page") return "第";
+    if (key === "of") return "共";
+    let match = /^Page (\d+)$/.exec(key);
+    if (match) return "第 " + match[1] + " 页";
+    match = /^of (\d+)$/.exec(key);
+    if (match) return "页 / 共 " + match[1] + " 页";
+    match = /^Total\s+(.+)$/.exec(key);
+    if (match) return "总计 " + match[1];
+    return null;
   }
 
   // v4.98.0 sidebar group caption (features/app-shell/components/SidebarNavigation.tsx,
@@ -261,15 +300,256 @@
       element.textContent.trim() === "";
   }
 
+  // v4.98.0 Langfuse-managed Home/curated dashboards render static template
+  // copy (markdown section notes + chart titles/descriptions) inside grid
+  // tiles whose placement id is generated by @langfuse/shared
+  // curatedDashboards.publishSections ("langfuse-chart-..."). Those are product
+  // copy, unlike project-created widgets. Admit only p/h1-h3 text inside such
+  // a curated tile; project widget titles/descriptions, copies and user
+  // markdown in project placements have other/dynamic placement ids and stay
+  // untouched. Markdown paragraphs carry .whitespace-pre-wrap on the p itself,
+  // so an excluded ancestor is allowed only when it is this element.
+  function isCuratedCopyElement(element) {
+    if (!element || !element.matches("p,h1,h2,h3")) return false;
+    if (!element.closest('[data-placement-id^="langfuse-chart-"]')) return false;
+    const excludedAncestor = element.closest(excluded);
+    return !excludedAncestor || excludedAncestor === element;
+  }
+
+  // design-system/fields/internal/InputControl/InputControl.pure.tsx:150 renders
+  // a segmented field's prefix in span.font-mono (the "Env" caption of the
+  // environment combobox). Only that prefix span, directly inside the wrapper
+  // that also holds an input/textarea/combobox/button, is admitted.
+  function isFieldPrefixLabel(element) {
+    if (!element || !element.matches("span.font-mono")) return false;
+    const parent = element.parentElement;
+    return Boolean(parent) && parent.querySelector(':scope > input, :scope > textarea, :scope > [role="combobox"], :scope > button, :scope > * [role="combobox"]') !== null;
+  }
+
+  // Inputs/textarea themselves may carry .font-mono (e.g. SearchInput). Only
+  // their placeholder label is readable; values stay untouched. An input nested
+  // inside user markdown, code or another protected ancestor is never reached.
+  function isPlaceholderControl(element) {
+    if (!element || !element.matches("input,textarea") || !element.hasAttribute("placeholder")) return false;
+    const guard = element.closest(protectedContent);
+    return !guard || guard === element;
+  }
+
+  // components/design-system/fields/QueryInput/QueryInput.tsx:1667 renders the
+  // empty search composer placeholder as div.font-mono.truncate inside
+  // [data-testid="search-bar"], mirrored in its title attribute. The editable
+  // query itself is [contenteditable] and stays protected.
+  function isSearchPlaceholder(element) {
+    return Boolean(element) && element.matches("div.font-mono.truncate") &&
+      element.closest('[data-testid="search-bar"]') !== null;
+  }
+
+  // components/table/data-table-controls.tsx:988: the filter panel heading is
+  // a static span.text-sm.font-bold (not a control element). Table cells and
+  // other protected content are rejected by excluded() before this applies.
+  function isStaticLabelSpan(element) {
+    return Boolean(element) && element.tagName === "SPAN" &&
+      element.classList.contains("text-sm") && element.classList.contains("font-bold");
+  }
+
+  // components/table/DataTablePagination.tsx:122 and
+  // components/design-system/PaginationBar/PaginationBar.tsx:98 both root their
+  // footer in @container/pagination; only text there gets the count templates.
+  function isPaginationElement(element) {
+    return Boolean(element) && element.closest('[class*="@container/pagination"]') !== null;
+  }
+
+  // components/ui/SplashScreen.tsx:116 renders the first-run onboarding board
+  // (Sessions, Users, Alerts, Skills, Prompts, Scores, Annotation queues,
+  // Datasets) inside div.flex.w-full.justify-center > div.flex.w-full.max-w-4xl.
+  // Everything there is static product onboarding copy; dictionary lookups keep
+  // unknown/dynamic values unchanged.
+  function isOnboardingElement(element) {
+    return Boolean(element) && element.closest('div.flex.w-full.justify-center > div.flex.w-full.max-w-4xl.flex-col.items-center.p-8') !== null;
+  }
+
+  // features/evals/v2/components/EvaluatorsEmptyState/components/EvaluatorsEmptyStateView/EvaluatorsEmptyStateView.tsx:22
+  function isEvaluatorsEmptyState(element) {
+    return Boolean(element) && element.closest('div.mx-auto.flex.w-full.max-w-5xl.flex-col.items-center.px-8.pt-24.pb-8') !== null;
+  }
+
+  // features/onboarding/featureState/components/FeatureEmptyState/FeatureEmptyState.tsx:175
+  function isFeatureErrorState(element) {
+    return Boolean(element) && element.closest('section[aria-labelledby="feature-empty-state-title"]') !== null;
+  }
+
+  // components/design-system/Banner/Banner.pure.tsx:146: static product banners
+  // (e.g. No LLM connection configured, paused Topics). Dictionary-exact copy
+  // only, so runtime error strings/user values stay untouched.
+  function isProductBanner(element) {
+    return Boolean(element) && element.closest('div[role="alert"][data-variant], div[role="status"][data-variant]') !== null;
+  }
+
+  // Radix dialogs/popovers carry static labels and helper copy (Playground
+  // configuration, credentials, etc.). Dictionary-exact only; inputs, code,
+  // markdown, editor and user-content guards remain in force above this.
+  function isDialogCopy(element) {
+    if (!element || !element.closest('[role="dialog"], [role="alertdialog"]')) return false;
+    // Titles and helper/description paragraphs only. Inputs, editors, user
+    // previews and plain div/span user labels are not admitted here.
+    if (element.matches("h2,h3,h4,h5")) return true;
+    return element.matches("p") && (element.classList.contains("text-muted-foreground") ||
+      element.classList.contains("text-sm") || element.classList.contains("text-xs") ||
+      element.classList.contains("text-foreground-secondary") || element.classList.contains("text-dark-yellow"));
+  }
+
+  function isPopoverCopy(element) {
+    if (!element || !element.closest('[data-radix-popper-content-wrapper]')) return false;
+    // Product-owned headings/help paragraphs only. Do NOT admit generic
+    // div/span: tool names and descriptions (PlaygroundTools) are user data.
+    return element.matches("h4,h5,p");
+  }
+
+  // components/date-picker.tsx:395-447: plain span preset labels in PopoverContent.
+  function isDatePickerPresetLabel(element) {
+    return Boolean(element) && element.matches("span") &&
+      element.closest('[data-radix-popper-content-wrapper] [class*="p-1"] > div[aria-disabled] > span') !== null;
+  }
+
+  // Only the Langfuse-maintained Home dashboard picker may translate option
+  // labels, default badges, group headings and its empty message. Other
+  // selects can contain user-created environments/models/dataset names.
+  function isDashboardSelectOption(element) {
+    if (!element) return false;
+    const item = element.closest('[cmdk-item],[cmdk-group-heading],[cmdk-empty],[role="option"]');
+    const list = item?.closest('[cmdk-list],[role="listbox"]');
+    if (!list?.id) return false;
+    const trigger = document.querySelector('[role="combobox"][aria-controls="' + CSS.escape(list.id) + '"]');
+    return Boolean(trigger) && ["Home dashboard", "首页仪表盘"].includes(trigger.getAttribute("aria-label"));
+  }
+
+  function isTooltipCopy(element) {
+    return Boolean(element) && element.closest('[role="tooltip"]') !== null;
+  }
+
+  // Empty messages inside dropdown menus/lists only (not toasts or other status).
+  function isDropdownStatus(element) {
+    return Boolean(element) && element.closest('[role="menu"] [role="status"], [role="listbox"] [role="status"]') !== null;
+  }
+
+  // Playground static labels: ModelParameters p.font-bold (route-scoped), Output
+  // p.flex-1.text-xs.font-bold, buttons whose label is a child <p>, and the
+  // PlaygroundPage window counter span. Ordinary content paragraphs stay blocked.
+  function isPlaygroundStaticLabel(element) {
+    if (!element) return false;
+    if (element.matches("p.flex-1.text-xs.font-bold")) return true;
+    if (/\/playground(?:\/|$)/.test(location.pathname) && element.matches("p.font-bold")) return true;
+    const span = element.closest("span.whitespace-nowrap");
+    return Boolean(span) && /^\d+ windows?$/.test(span.textContent.trim()) &&
+      Boolean(span.parentElement?.matches("div.text-muted-foreground.items-center.gap-2.text-sm"));
+  }
+
+  // CodeMirror 6 placeholder for Playground chat messages (ChatMessageComponent.tsx:403).
+  // Only the placeholder span is exempted from .cm-editor protection; editor text
+  // and user-authored prompt content remain untouched.
+  function isEditorPlaceholder(element) {
+    return Boolean(element) && element.closest(".cm-placeholder") !== null;
+  }
+
+  // features/experiments/components/ExperimentMetricStrip.tsx:159 MetricStripMessage.
+  function isMetricStripMessage(element) {
+    return Boolean(element) && element.matches("div.text-muted-foreground.flex.h-full.items-center.justify-center.text-sm");
+  }
+
+  // Table-sidebar CategoricalFilterSelect empty facet (not the popover cmdk empty).
+  function isFilterFacetEmpty(element) {
+    return Boolean(element) && element.matches("div.text-muted-foreground.px-2.py-1.text-xs");
+  }
+
+  // Command empty text inside a Radix popper (Playground tools, selectors).
+  function isCommandEmpty(element) {
+    return Boolean(element) && element.matches("[cmdk-empty]") &&
+      element.closest('[data-radix-popper-content-wrapper]') !== null;
+  }
+
+  // PagedSettingsContainer.tsx:137 and SettingsPage.tsx:72 static section captions.
+  function isSettingsSectionLabel(element) {
+    return Boolean(element) && element.matches("span.text-foreground.flex.h-8.items-center.px-2.text-xs.font-bold");
+  }
+
+  // SettingsDangerZone.tsx:29-30 / AIFeatureSettingRow.tsx:25-27 static settings rows.
+  function isSettingsInfoRowCopy(element) {
+    if (!element || !element.matches("h4.font-bold, p.text-sm")) return false;
+    const parent = element.parentElement;
+    const row = parent?.parentElement;
+    if (!parent || !row) return false;
+    if (parent.matches("div.flex.flex-col.gap-1") &&
+        row.matches("div.flex.flex-row.items-center.justify-between.gap-4")) return true;
+    return parent.matches("div") && row.matches("div.flex.items-center.justify-between.gap-4.p-3") &&
+      row.classList.contains("border-b");
+  }
+
+  // components/design-system/SwitchInput (public sharing etc.) description line.
+  function isSwitchDescription(element) {
+    return Boolean(element) && element.matches("span.text-muted-foreground.min-w-0.text-sm.leading-5");
+  }
+
+  // GatewayPlaceholder Frame description (GatewayNotDeployedNotice.tsx:11).
+  function isGatewayNoticeCopy(element) {
+    return Boolean(element) && element.matches("p.text-foreground-secondary.max-w-lg.text-base") &&
+      Boolean(element.parentElement?.matches("div.flex.flex-col.items-center.gap-3.text-center"));
+  }
+
+  // components/table/data-table.tsx:1702: empty-table message is inside a td;
+  // admit only this one absolute message box, never ordinary table cells.
+  function isTableEmptyMessage(element) {
+    const td = element?.closest("td");
+    if (!td) return false;
+    const box = td.firstElementChild;
+    return Boolean(box) && box.classList.contains("text-muted-foreground") &&
+      box.classList.contains("pointer-events-none") && box.classList.contains("absolute") &&
+      (box === element || box.contains(element));
+  }
+
+  // components/table/data-table-controls.tsx:765 and :819. Dynamic suffix is
+  // the user's typed filter query and is preserved verbatim.
+  function isFilterNoMatch(element) {
+    return Boolean(element) && element.matches("p.text-muted-foreground.text-xs") &&
+      /^No filters match "[\s\S]*"$/.test(element.textContent.trim());
+  }
+
+  // components/nav VersionAttentionDot status dots: aria-label/title only.
+  function isStatusIndicator(element) {
+    return Boolean(element) && element.matches('span[role="img"][aria-label]');
+  }
+
+  // features/topics/TopicSetupNotice.tsx:56: centered explanation above the
+  // Set up topics / Learn more buttons.
+  function isTopicsEmptyCopy(element) {
+    return Boolean(element) && element.matches("p.text-pretty.text-muted-foreground") &&
+      element.classList.contains("max-w-100");
+  }
+
   function allowed(element, text) {
-    if (!element || (element.closest(excluded) && !isCellActionButton(element))) return false;
+    if (!element) return false;
+    if (element.closest(excluded) && !isCellActionButton(element) && !isCuratedCopyElement(element) &&
+        !isFieldPrefixLabel(element) && !isSearchPlaceholder(element) && !isTableEmptyMessage(element) &&
+        !isEditorPlaceholder(element)) return false;
+    if (isOnboardingElement(element) || isTopicsEmptyCopy(element) ||
+        isEvaluatorsEmptyState(element) || isFeatureErrorState(element) || isProductBanner(element) ||
+        isDialogCopy(element) || isPopoverCopy(element) || isDatePickerPresetLabel(element) ||
+        isDashboardSelectOption(element) ||
+        isPlaygroundStaticLabel(element) || isEditorPlaceholder(element) || isMetricStripMessage(element) ||
+        isFilterFacetEmpty(element) || isCommandEmpty(element) || isSettingsSectionLabel(element) ||
+        isSettingsInfoRowCopy(element) || isSwitchDescription(element) || isGatewayNoticeCopy(element) ||
+        isTooltipCopy(element) || isDropdownStatus(element) || isTableEmptyMessage(element) ||
+        isFilterNoMatch(element) || isStatusIndicator(element)) return true;
     const anchor = element.closest("a[href]");
     if (anchor) {
       const url = new URL(anchor.href, location.href);
       // Match known navigation/action labels on known routes. Entity links are data.
       return (url.origin === location.origin && (url.pathname === "/" || routes.test(url.pathname))) ||
-        ["Learn more", "Documentation", "Book a call"].includes(text.trim());
+        ["Learn more", "Documentation", "Book a call", "Edit this dashboard in Dashboards", "Edit dashboard",
+         "Releases", "Changelog", "Roadmap", "Compare versions", "Update", "Use Demo App", "See docs", "Read docs",
+         "Self-hosting guide"].includes(text.trim());
     }
+    if (isPaginationElement(element) || isStaticLabelSpan(element) ||
+        isFieldPrefixLabel(element) || isSearchPlaceholder(element)) return true;
     const control = element.closest(controls);
     if (!control) return false;
     // Only a role="group" caption that is a direct child of the heading div whose
@@ -277,7 +557,11 @@
     // Spans in user content, plain role="group" widgets and groups with a
     // missing/mismatched aria-labelledby are rejected here.
     if (control.matches('[role="group"] > div > span')) return isGroupHeading(control);
+    if (control.matches("p")) return isCuratedCopyElement(control) || Boolean(control.closest("button"));
     if (/^H[123]$/.test(control.tagName)) {
+      // Curated dashboard tiles hold reviewed template titles (also on the
+      // /dashboards/:id detail route); everything else needs the whitelist.
+      if (isCuratedCopyElement(control)) return true;
       // Detail-page headings are often user-created names.
       return headings.has(text.trim()) && !detailRoute.test(location.pathname);
     }
@@ -296,9 +580,11 @@
     if (!root.isConnected) return;
     const elements = [];
     if (root.nodeType === Node.ELEMENT_NODE) elements.push(root);
-    if (root.querySelectorAll) elements.push(...root.querySelectorAll(controls + ',a[href],input[placeholder]'));
+    if (root.querySelectorAll) elements.push(...root.querySelectorAll(controls + ',a[href],input[placeholder],[role="tooltip"],[role="status"],[role="img"][aria-label],a[href] span[title],[cmdk-item] span[title],[data-radix-popper-content-wrapper] [title]'));
     for (const element of elements) {
-      if (element.closest(protectedContent) && !isCellActionButton(element)) continue;
+      const placeholderControl = isPlaceholderControl(element);
+      if (element.closest(protectedContent) && !isCellActionButton(element) &&
+          !isSearchPlaceholder(element) && !placeholderControl) continue;
       for (const attribute of ["aria-label", "title", "placeholder"]) {
         const source = element.getAttribute(attribute);
         if (!source) continue;
@@ -306,7 +592,7 @@
         const canTranslate = attribute === "placeholder" && element.matches('input,textarea')
           ? true
           : allowed(element, source);
-        const translated = canTranslate && translate(source);
+        const translated = canTranslate && translate(source, element);
         if (translated) {
           remember(element, attribute, source, translated);
           element.setAttribute(attribute, translated);
@@ -317,15 +603,25 @@
     if (root.nodeType === Node.TEXT_NODE) nodes.push(root);
     else {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-        acceptNode: node => node.parentElement?.closest(excluded) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+        acceptNode: node => {
+          const parent = node.parentElement;
+          if (!parent) return NodeFilter.FILTER_REJECT;
+          return !parent.closest(excluded) || isCuratedCopyElement(parent) ||
+            isFieldPrefixLabel(parent) || isSearchPlaceholder(parent) || isTableEmptyMessage(parent) || isEditorPlaceholder(parent)
+            ? NodeFilter.FILTER_ACCEPT
+            : NodeFilter.FILTER_REJECT;
+        },
       });
       while (walker.nextNode()) nodes.push(walker.currentNode);
     }
     for (const node of nodes) {
-      if (node.parentElement?.closest(excluded)) continue;
+      const parent = node.parentElement;
+      if (parent?.closest(excluded) && !isCuratedCopyElement(parent) &&
+          !isFieldPrefixLabel(parent) && !isSearchPlaceholder(parent) && !isTableEmptyMessage(parent) &&
+          !isEditorPlaceholder(parent)) continue;
       const source = node.nodeValue;
-      if (!allowed(node.parentElement, source)) continue;
-      const translated = translate(source);
+      if (!allowed(parent, source)) continue;
+      const translated = translate(source, parent);
       if (translated) {
         remember(node, "text", source, translated);
         node.nodeValue = translated;

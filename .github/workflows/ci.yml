@@ -21,4 +21,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: langfuse-zh-ui
-          path: dist/langfuse-zh-ui-0.2.0.zip
+          path: dist/langfuse-zh-ui-0.3.0.zip

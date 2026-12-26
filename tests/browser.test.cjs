@@ -18,7 +18,7 @@ const { chromium, expect } = require("@playwright/test");
 const extensionDir = path.resolve(__dirname, "../extension");
 const manifest = JSON.parse(fs.readFileSync(path.join(extensionDir, "manifest.json"), "utf8"));
 // Freeze inputs for this run so a concurrent developer edit cannot mix versions.
-const sources = Object.fromEntries([manifest.action.default_popup, "popup.js", "popup.css", "dictionary.js", "translate.js"].map((file) => [file, fs.readFileSync(path.join(extensionDir, file), "utf8")]));
+const sources = Object.fromEntries([manifest.action.default_popup, "popup.js", "popup.css", "dictionary.js", "translate.js", "autostart.js"].map((file) => [file, fs.readFileSync(path.join(extensionDir, file), "utf8")]));
 const noTranslator = process.env.NO_TRANSLATOR === "1";
 const popupOrigin = "https://extension-popup.test";
 let browser;
@@ -46,6 +46,9 @@ async function fixture(t, body, options = {}) {
   const unexpectedRequests = [];
   const errors = [];
   const injections = [];
+  const registered = [];
+  const granted = new Set();
+  let autoRuns = 0;
   // Every request is either fulfilled from these synthetic fixtures or aborted.
   await context.route("**/*", async (route) => {
     const requestURL = new URL(route.request().url());
@@ -72,15 +75,52 @@ async function fixture(t, body, options = {}) {
 
   async function inject(files) {
     for (const file of files) {
-      assert.ok(["dictionary.js", "translate.js"].includes(file), `Unexpected injected file: ${file}`);
-      if (noTranslator && file === "translate.js") continue;
+      assert.ok(["dictionary.js", "translate.js", "autostart.js"].includes(file), `Unexpected injected file: ${file}`);
+      if (noTranslator && ["translate.js", "autostart.js"].includes(file)) continue;
       await page.addScriptTag({ content: sources[file] });
     }
   }
 
+  // Emulate Chrome injecting a registered dynamic content script on each new
+  // document of that origin (including reload). The bundle files stay real.
+  page.on("load", async () => {
+    const pattern = new URL(page.url()).origin + "/*";
+    const scripts = registered.filter((script) => script.matches.includes(pattern));
+    if (!scripts.length) return;
+    autoRuns += 1;
+    try {
+      await inject([...new Set(scripts.flatMap((script) => script.js))]);
+    } catch (error) {
+      if (!options.allowAutoInjectionError) errors.push("auto injection: " + error.message);
+    }
+  });
+
   const popup = await context.newPage();
   popup.on("pageerror", (error) => errors.push(error.message));
   await popup.exposeFunction("testActiveTab", () => options.noActiveTab ? [] : [{ id: 17, url: page.url() }]);
+  await popup.exposeFunction("testPermissionContains", async (origin) => granted.has(origin));
+  await popup.exposeFunction("testPermissionRequest", async (origin) => {
+    if (options.denyRemember) return false;
+    granted.add(origin);
+    return true;
+  });
+  await popup.exposeFunction("testPermissionRemove", async (origin) => {
+    granted.delete(origin);
+    return true;
+  });
+  await popup.exposeFunction("testGetRegisteredScripts", async () => registered.map((script) => ({ ...script, js: [...script.js], matches: [...script.matches] })));
+  await popup.exposeFunction("testRegisterScripts", async (scripts) => {
+    for (const script of scripts) {
+      if (registered.some((entry) => entry.id === script.id)) throw new Error("Duplicate script ID " + script.id);
+      registered.push({ ...script, js: [...script.js], matches: [...script.matches] });
+    }
+  });
+  await popup.exposeFunction("testUnregisterScripts", async (request) => {
+    for (const id of request.ids) {
+      const index = registered.findIndex((script) => script.id === id);
+      if (index >= 0) registered.splice(index, 1);
+    }
+  });
   await popup.exposeFunction("testExecuteScript", async (request) => {
     assert.equal(request.target.tabId, 17);
     if (options.rejectInjection) throw new Error("Synthetic browser injection denial");
@@ -96,6 +136,11 @@ async function fixture(t, body, options = {}) {
   await popup.addInitScript(() => {
     globalThis.chrome = {
       tabs: { query: () => globalThis.testActiveTab() },
+      permissions: {
+        contains: (request) => globalThis.testPermissionContains(request.origins[0]),
+        request: (request) => globalThis.testPermissionRequest(request.origins[0]),
+        remove: (request) => globalThis.testPermissionRemove(request.origins[0]),
+      },
       scripting: {
         executeScript: (request) => globalThis.testExecuteScript({
           target: request.target,
@@ -103,6 +148,9 @@ async function fixture(t, body, options = {}) {
           source: request.func?.toString(),
           args: request.args || [],
         }),
+        getRegisteredContentScripts: () => globalThis.testGetRegisteredScripts(),
+        registerContentScripts: (scripts) => globalThis.testRegisterScripts(scripts),
+        unregisterContentScripts: (request) => globalThis.testUnregisterScripts(request),
       },
     };
   });
@@ -119,23 +167,74 @@ async function fixture(t, body, options = {}) {
     await popup.getByRole("button", { name: enabled ? "切换为中文" : "恢复英文", exact: true }).click();
     await expect(popup.getByRole("status")).not.toHaveText("", { timeout: 3000 });
   }
-  return { page, popup, injections, inject, setEnabled };
+  return { page, popup, injections, inject, setEnabled, registered, granted, getAutoRuns: () => autoRuns };
 }
 
-test("MV3 popup entry is opt-in and opening it does not translate the page", { timeout: 15000 }, async (t) => {
+test("MV3 popup stays opt-in, remembers the default origin after one click, auto-applies on reload and forgets on restore", { timeout: 20000 }, async (t) => {
   t.diagnostic(`translate.js sha256=${createHash("sha256").update(sources["translate.js"]).digest("hex")}; NO_TRANSLATOR=${noTranslator}`);
   assert.equal(manifest.manifest_version, 3);
   assert.ok(manifest.permissions.includes("activeTab"));
   assert.ok(manifest.permissions.includes("scripting"));
-  assert.ok(!(manifest.content_scripts || []).some((entry) => entry.js?.includes("translate.js")), "Translation must not auto-inject on navigation");
-  const { page, popup, injections, setEnabled } = await fixture(t, '<nav><a id="traces" href="/project/fixture/traces">Traces</a></nav>');
+  assert.ok(!manifest.permissions.includes("<all_urls>"));
+  assert.deepEqual(manifest.optional_host_permissions, ["https://*/*", "http://*/*"]);
+  assert.ok(!(manifest.content_scripts || []).some((entry) => entry.js?.includes("translate.js")), "Nothing auto-injects before an explicit opt-in");
+  const { page, popup, injections, setEnabled, registered, granted, getAutoRuns } = await fixture(t, '<nav><a id="traces" href="/project/fixture/traces">Traces</a></nav>');
   assert.deepEqual(injections, []);
+  assert.equal(getAutoRuns(), 0);
+  assert.equal(registered.length, 0);
+  assert.equal(granted.size, 0);
   assert.equal(await page.locator("#traces").textContent(), "Traces");
   await setEnabled(true);
   await expect(page.locator("#traces")).toHaveText("调用链");
-  await expect(popup.getByRole("status")).toHaveText("中文已启用。");
+  await expect(popup.getByRole("status")).toHaveText("中文已启用，并已记住此站点默认中文。");
+  assert.equal(granted.has("https://cloud.langfuse.com/*"), true);
+  assert.equal(registered.length, 1);
+  assert.deepEqual(registered[0].matches, ["https://cloud.langfuse.com/*"]);
+  assert.deepEqual(registered[0].js, ["dictionary.js", "translate.js", "autostart.js"]);
+  assert.equal(registered[0].persistAcrossSessions, true);
   await page.reload();
-  assert.equal(await page.locator("#traces").textContent(), "Traces", "A new document requires an explicit click again");
+  await expect(page.locator("#traces")).toHaveText("调用链");
+  assert.equal(getAutoRuns(), 1, "Reload auto-runs the registered scripts with no popup click");
+  await setEnabled(false);
+  await expect(page.locator("#traces")).toHaveText("Traces");
+  await expect(popup.getByRole("status")).toHaveText("已恢复英文，并已取消此站点默认中文。");
+  assert.equal(registered.length, 0);
+  assert.equal(granted.size, 0);
+  await page.reload();
+  await page.waitForTimeout(120);
+  assert.equal(await page.locator("#traces").textContent(), "Traces", "Restore removes the remembered default");
+  assert.equal(getAutoRuns(), 1);
+});
+
+test("denying the optional site permission still translates this page once but does not remember a default", { timeout: 15000 }, async (t) => {
+  const { page, popup, setEnabled, registered, granted } = await fixture(t, '<button id="save">Save</button>', { denyRemember: true });
+  await setEnabled(true);
+  await expect(page.locator("#save")).toHaveText("保存");
+  await expect(popup.getByRole("status")).toHaveText("中文已启用（仅本次）。请允许当前站点的访问权限以记住默认。");
+  assert.equal(registered.length, 0);
+  assert.equal(granted.size, 0);
+  await page.reload();
+  await page.waitForTimeout(120);
+  assert.equal(await page.locator("#save").textContent(), "Save");
+});
+
+test("persistent default scripts are scoped to the exact origin and never registered for unrecognized pages", { timeout: 20000 }, async (t) => {
+  const first = await fixture(t, '<nav><a id="traces" href="/project/fixture/traces">Traces</a></nav>', { url: "https://one.langfuse.test/project/a/traces" });
+  await first.setEnabled(true);
+  await expect(first.page.locator("#traces")).toHaveText("调用链");
+  assert.deepEqual(first.registered.map((script) => script.matches), [["https://one.langfuse.test/*"]]);
+  assert.equal(first.granted.has("https://one.langfuse.test/*"), true);
+  assert.equal(first.granted.has("https://two.langfuse.test/*"), false);
+  await first.setEnabled(false);
+
+  const notes = await fixture(t, '<main><h1>Delivery notes</h1><button id="save">Save</button></main>', { url: "https://notes.example.test/traces", title: "Notes" });
+  await notes.setEnabled(true);
+  await expect(notes.popup.getByRole("status")).toHaveText("当前页面未识别为 Langfuse。");
+  assert.equal(notes.registered.length, 0, "Do not keep a default for a site that is not Langfuse");
+  assert.equal(notes.granted.size, 0);
+  await notes.setEnabled(false);
+  assert.equal(notes.registered.length, 0);
+  assert.equal(await notes.page.locator("h1").textContent(), "Delivery notes");
 });
 
 test("loading scripts without explicit activation remains inert", { timeout: 15000 }, async (t) => {
@@ -790,7 +889,7 @@ for (const top of [
     const { page, popup, setEnabled } = await fixture(t, `<nav><a id="settings-link" href="/account/settings">Settings</a><a id="migration-link" href="/v4-migration">Overview</a></nav><main><h1 id="page-heading">${top.heading}</h1><button id="save">Save</button><input id="search" placeholder="Search..."></main>`,
       { url: `https://cloud.langfuse.com${top.path}`, title: "Langfuse" });
     await setEnabled(true);
-    await expect(popup.getByRole("status")).toHaveText("中文已启用。");
+    await expect(popup.getByRole("status")).toHaveText("中文已启用，并已记住此站点默认中文。");
     await expect(page.locator("#page-heading")).toHaveText(top.expected);
     await expect(page.locator("#save")).toHaveText("保存");
     await expect(page.locator("#search")).toHaveAttribute("placeholder", "搜索…");
@@ -1236,3 +1335,329 @@ for (const detail of v498MergedDetailRoutes) {
     assert.deepEqual(await snapshot(), before);
   });
 }
+
+test("curated Home dashboard copy: markdown notes and chart titles/descriptions translate only in managed langfuse-chart tiles", { timeout: 30000 }, async (t) => {
+  const noteTraffic = "Understand how much your application is used and where requests originate. Counts use the selected time range; distinct traces are counted across that whole range.";
+  const noteCost = "Compare models and token categories using the same dashboard filters. Each chart is independent: cost is measured in USD and usage in tokens. Click a legend item to hide or show it.";
+  const html = [
+    '<main>',
+    '<div id="managed-note" data-placement-id="langfuse-chart-home-v4-section-0"><section aria-label="Markdown"><div class="io-message-content"><div class="group/markdown"><div class="space-y-2"><h2 id="note-title" class="text-xl font-bold">Traffic</h2><p id="note-copy" class="mb-2 whitespace-pre-wrap last:mb-0">' + noteTraffic + '</p></div></div></div></section></div>',
+    '<div id="managed-chart-level" data-placement-id="langfuse-chart-home-v4-traffic"><section aria-label="Observations by level"><div data-card-drag-handle=""><div class="flex shrink-0 flex-col px-4 pt-3 pb-4"><h3 id="chart-title" class="truncate text-base leading-5 font-bold tracking-tight" title="Observations by level">Observations by level</h3><p id="chart-desc" class="text-muted-foreground truncate text-sm" title="Observation counts per time bucket.">Observation counts per time bucket.</p></div></div></section></div>',
+    '<div id="managed-chart-names" data-placement-id="langfuse-chart-home-v4-trace-names"><section aria-label="Trace names"><div data-card-drag-handle=""><div class="flex shrink-0 flex-col px-4 pt-3 pb-4"><h3 id="names-title" title="Trace names">Trace names</h3><p id="names-desc" class="text-muted-foreground truncate text-sm" title="The top 20 trace names by trace count.">The top 20 trace names by trace count.</p></div></div></section></div>',
+    '<div id="managed-note-cost" data-placement-id="langfuse-chart-home-v4-section-1"><section aria-label="Markdown"><div class="io-message-content"><div class="group/markdown"><div class="space-y-2"><h2 id="cost-title">Cost and usage</h2><p id="cost-copy" class="mb-2 whitespace-pre-wrap">' + noteCost + '</p></div></div></div></section></div>',
+    '<div id="project-copy" data-placement-id="widget_copy_42"><section aria-label="Traffic"><h2 id="project-note-title">Traffic</h2><p id="project-note-copy" class="mb-2 whitespace-pre-wrap">' + noteTraffic + '</p><h3 id="project-chart-title" title="Trace names">Trace names</h3><p id="project-chart-desc" title="The top 20 trace names by trace count.">The top 20 trace names by trace count.</p></section></div>',
+    '<article id="standalone-markdown" class="io-message-content"><div class="group/markdown"><h2 id="standalone-title">Cost and usage</h2><p id="standalone-copy" class="whitespace-pre-wrap">' + noteCost + '</p></div></article>',
+    '<div id="outside"><h3 id="outside-title">Trace names</h3><p id="outside-desc">Observation counts per time bucket.</p></div>',
+    '</main>',
+  ].join("");
+  const { page, setEnabled } = await fixture(t, html, { url: "https://cloud.langfuse.com/project/fixture" });
+  const snapshot = (selector) => page.locator(selector).evaluateAll((nodes) => nodes.map((node) => node.outerHTML));
+  const managedSelector = "#managed-note, #managed-chart-level, #managed-chart-names, #managed-note-cost";
+  const protectedSelector = "#project-copy, #standalone-markdown, #outside";
+  const managedBefore = await snapshot(managedSelector);
+  const protectedBefore = await snapshot(protectedSelector);
+  await setEnabled(true);
+  await expect(page.locator("#note-title")).toHaveText("流量");
+  await expect(page.locator("#note-copy")).toHaveText("了解应用的使用量以及请求来源。计数基于所选时间范围；不同调用链按整个时间范围去重统计。");
+  await expect(page.locator("#chart-title")).toHaveText("按级别统计观测");
+  await expect(page.locator("#chart-title")).toHaveAttribute("title", "按级别统计观测");
+  await expect(page.locator("#chart-desc")).toHaveText("每个时间段的观测记录数量。");
+  await expect(page.locator("#chart-desc")).toHaveAttribute("title", "每个时间段的观测记录数量。");
+  await expect(page.locator("#names-title")).toHaveText("调用链名称");
+  await expect(page.locator("#names-title")).toHaveAttribute("title", "调用链名称");
+  await expect(page.locator("#names-desc")).toHaveText("按调用链数量排序的前 20 个调用链名称。");
+  await expect(page.locator("#names-desc")).toHaveAttribute("title", "按调用链数量排序的前 20 个调用链名称。");
+  await expect(page.locator("#cost-title")).toHaveText("费用与用量");
+  await expect(page.locator("#cost-copy")).toHaveText("使用相同的仪表盘筛选条件比较各模型和 Token 类别。每个图表相互独立：费用以美元计量，用量以 Token 计量。点击图例项可隐藏或显示对应内容。");
+  assert.deepEqual(await snapshot(protectedSelector), protectedBefore, "project widget copies, standalone markdown and outside paragraphs must stay English");
+  await expect(page.locator("#project-note-title")).toHaveText("Traffic");
+  await expect(page.locator("#project-note-copy")).toHaveText(noteTraffic);
+  await expect(page.locator("#project-chart-title")).toHaveText("Trace names");
+  await expect(page.locator("#project-chart-desc")).toHaveText("The top 20 trace names by trace count.");
+  await expect(page.locator("#standalone-title")).toHaveText("Cost and usage");
+  await expect(page.locator("#standalone-copy")).toHaveText(noteCost);
+  await expect(page.locator("#outside-title")).toHaveText("Trace names");
+  await expect(page.locator("#outside-desc")).toHaveText("Observation counts per time bucket.");
+  await setEnabled(false);
+  assert.deepEqual(await snapshot(managedSelector), managedBefore, "restore returns curated copy and title attributes");
+  assert.deepEqual(await snapshot(protectedSelector), protectedBefore);
+});
+
+const curatedHomeCopy = [
+  ["Traffic", "流量"],
+  ["Understand how much your application is used and where requests originate. Counts use the selected time range; distinct traces are counted across that whole range.", "了解应用的使用量以及请求来源。计数基于所选时间范围；不同调用链按整个时间范围去重统计。"],
+  ["All observation records in the selected period.", "所选时间范围内的全部观测记录。"],
+  ["Distinct trace IDs among observations in the selected period.", "所选时间范围内观测记录涉及的不同调用链 ID。"],
+  ["Trace records in the selected period.", "所选时间范围内的调用链记录。"],
+  ["Observations by level", "按级别统计观测"],
+  ["Observation counts per time bucket.", "每个时间段的观测记录数量。"],
+  ["Trace names", "调用链名称"],
+  ["The top 20 trace names by trace count.", "按调用链数量排序的前 20 个调用链名称。"],
+  ["Cost and usage", "费用与用量"],
+  ["Compare models and token categories using the same dashboard filters. Each chart is independent: cost is measured in USD and usage in tokens. Click a legend item to hide or show it.", "使用相同的仪表盘筛选条件比较各模型和 Token 类别。每个图表相互独立：费用以美元计量，用量以 Token 计量。点击图例项可隐藏或显示对应内容。"],
+  ["Cost of generation-like observations over time.", "生成类观测记录的费用随时间变化。"],
+  ["Tokens by model", "按模型统计 Token 用量"],
+  ["Token usage of generation-like observations over time.", "生成类观测记录的 Token 用量随时间变化。"],
+  ["Input, output and custom cost categories.", "输入、输出及自定义费用类别。"],
+  ["Tokens by type", "按类型统计 Token 用量"],
+  ["Input, output and custom token categories.", "输入、输出及自定义 Token 类别。"],
+  ["Cost by user", "按用户统计费用"],
+  ["The top 20 users by generation cost.", "按生成费用排序的前 20 位用户。"],
+  ["Traces by user", "按用户统计调用链"],
+  ["The top 20 users by trace count.", "按调用链数量排序的前 20 位用户。"],
+  ["Compare generation duration by model at different percentiles. p50 describes the median; higher percentiles reveal slower requests. These are independent charts, so all comparisons stay visible.", "按不同百分位比较各模型的生成耗时。p50 表示中位数，百分位越高越能反映较慢的请求。这些图表相互独立，因此所有对比都保持可见。"],
+  ["Model latency p50", "模型耗时 p50"],
+  ["Model latency p75", "模型耗时 p75"],
+  ["Model latency p90", "模型耗时 p90"],
+  ["Model latency p95", "模型耗时 p95"],
+  ["Model latency p99", "模型耗时 p99"],
+  ["Generation duration in seconds by model.", "各模型的生成耗时（秒）。"],
+  ["Observation latency p95", "观测记录耗时 p95"],
+  ["The top 20 observation names ranked by p95 duration.", "按 p95 耗时排序的前 20 个观测记录名称。"],
+  ["Scores use their own timestamps and include all matching attachment targets. Numeric and categorical scores are shown separately. Grouping by score name and source keeps different evaluators distinguishable; edit a copy to select a specific target or score definition.", "评分使用各自的时间戳，并包含所有匹配的挂载目标。数值评分和分类评分分别显示。按评分名称和来源分组，可区分不同评估器；编辑副本可选择特定目标或评分定义。"],
+  ["Numeric scores over time", "数值评分随时间变化"],
+  ["Mean numeric score value by score name and source.", "按评分名称和来源统计的数值评分均值。"],
+  ["Boolean scores over time", "布尔评分随时间变化"],
+  ["Mean boolean score value by score name and source.", "按评分名称和来源统计的布尔评分均值。"],
+  ["Categorical score values", "分类评分取值"],
+  ["Score counts by score name and recorded category.", "按评分名称和记录的类别统计的评分数量。"],
+  ["Score counts", "评分数量"],
+  ["Numeric and boolean score counts by name and source.", "按名称和来源统计的数值及布尔评分数量。"],
+  ["Application latency", "应用耗时"],
+  ["Model responsiveness", "模型响应速度"],
+  ["Activity", "活动"],
+  ["Activity over time", "活动随时间变化"],
+  ["Environments", "环境"],
+  ["Spend", "支出"],
+  ["Cost distribution", "费用分布"],
+  ["Volume and models", "调用量与模型"],
+  ["Agent activity", "智能体活动"],
+  ["Tool reliability", "工具可靠性"],
+  ["Each chart uses the dashboard time range and filters. Duplicate a chart or clone this dashboard to tailor its series and formulas to your application.", "每张图表都使用仪表盘的时间范围和筛选条件。复制图表或克隆此仪表盘，即可针对你的应用调整数据系列和计算公式。"],
+];
+test("curated Home template copy dictionary covers all reviewed section notes, chart titles and descriptions inside managed tiles", { timeout: 30000 }, async (t) => {
+  const esc = (value) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const items = curatedHomeCopy.flatMap(([en], index) => [
+    '<h3 id="all-title-' + index + '" title="' + esc(en) + '">' + esc(en) + '</h3>',
+    '<p id="all-desc-' + index + '" class="text-muted-foreground truncate text-sm" title="' + esc(en) + '">' + esc(en) + '</p>',
+  ]);
+  const html = '<main><div id="all-curated" data-placement-id="langfuse-chart-home-v4-all">' + items.join("") + '</div></main>';
+  const { page, setEnabled } = await fixture(t, html, { url: "https://cloud.langfuse.com/project/fixture" });
+  await setEnabled(true);
+  const actual = await page.locator("#all-curated h3, #all-curated p").evaluateAll((nodes) => nodes.map((node) => [node.id, node.textContent, node.getAttribute("title")]));
+  const expected = curatedHomeCopy.flatMap(([, zh], index) => [
+    ["all-title-" + index, zh, zh],
+    ["all-desc-" + index, zh, zh],
+  ]);
+  assert.deepEqual(actual, expected);
+  await setEnabled(false);
+  assert.equal(await page.locator("#all-title-0").textContent(), "Traffic");
+  assert.equal(await page.locator("#all-title-0").getAttribute("title"), "Traffic");
+});
+
+test("real data-table filters, environment selector, search composer placeholder and pagination translate without touching inputs or user content", { timeout: 30000 }, async (t) => {
+  const searchEn = "Search — e.g. level:ERROR, -env:dev, latency:>2, scores.accuracy:>0.8";
+  const html = [
+    '<main>',
+    '<div id="filters-heading"><span class="text-sm font-bold">Filters</span></div>',
+    '<div id="env-field"><div class="relative"><span class="text-muted-foreground flex h-full shrink-0 items-center gap-1.5 font-mono text-xs">Env</span><div class="relative flex w-full min-w-0 items-center"><div id="env-trigger" role="combobox" aria-label="Environment" tabindex="0"><span>All environments</span></div></div></div></div>',
+    '<div id="pagination" class="@container/pagination flex w-full min-w-0 items-center justify-end gap-4">',
+    '<span id="pagination-total" class="text-muted-foreground hidden text-sm font-normal whitespace-nowrap">Total&nbsp;10.53K</span>',
+    '<p id="pagination-rows" class="hidden text-sm font-bold whitespace-nowrap">Rows per page</p>',
+    '<div id="pagination-page" class="flex shrink-0 items-center justify-center gap-1 text-sm font-bold whitespace-nowrap">Page <input id="page-input" type="number" value="1" aria-label="Page"><span id="pagination-of">of 1</span></div>',
+    '<span id="pagination-single">Page 1</span><button type="button" aria-label="Go to next page"></button>',
+    '</div>',
+    '<div data-testid="search-bar" role="search"><div id="composer-placeholder" class="text-muted-foreground pointer-events-none absolute top-1/2 left-2.75 -translate-y-1/2 truncate font-mono text-xs" title="' + searchEn + '">' + searchEn + '</div><div id="query-editor" role="combobox" contenteditable="true" class="ph-no-capture max-h-24 overflow-y-auto outline-none" aria-label="Search">Traffic</div></div>',
+    '<div id="search-filters-field"><div class="border-input bg-background flex w-full min-w-0 items-stretch overflow-hidden rounded-md border"><button type="button" aria-label="Search"></button><input id="filters-search" type="search" class="min-w-0 flex-1 appearance-none border-0 bg-transparent py-1 pr-2 pl-0 font-mono text-xs" value="Save" placeholder="Search filters" aria-label="Search filters"></div></div>',
+    '<div id="user-content"><span class="font-mono">Env</span><div class="font-mono truncate">' + searchEn + '</div><p id="outside-rows">Rows per page</p><p id="outside-of">of 1</p></div>',
+    '</main>',
+  ].join("");
+  const { page, setEnabled } = await fixture(t, html, { url: "https://cloud.langfuse.com/project/fixture/traces" });
+  const snapshot = (selector) => page.locator(selector).evaluateAll((nodes) => nodes.map((node) => node.outerHTML));
+  const changedSelector = "#filters-heading, #env-field, #pagination, #search-bar, #search-filters-field";
+  const protectedSelector = "#user-content";
+  await page.locator("#pagination").evaluate((node) => {
+    const split = document.createElement("span");
+    split.id = "pagination-split";
+    split.append("of ", document.createTextNode("1"));
+    node.append(split);
+  });
+  const changedBefore = await snapshot(changedSelector);
+  const protectedBefore = await snapshot(protectedSelector);
+  const pageTextNodes = await page.locator("#pagination-page").evaluate((node) => [...node.childNodes].filter((child) => child.nodeType === 3).map((child) => child.nodeValue.trim()).filter(Boolean));
+  await setEnabled(true);
+  await expect(page.locator("#filters-heading span")).toHaveText("筛选条件");
+  await expect(page.locator("#env-field > div > span")).toHaveText("环境");
+  await expect(page.locator("#env-trigger")).toHaveAttribute("aria-label", "环境");
+  await expect(page.locator("#env-trigger span")).toHaveText("全部环境");
+  await expect(page.locator("#pagination-total")).toHaveText("总计 10.53K");
+  await expect(page.locator("#pagination-rows")).toHaveText("每页行数");
+  await expect(page.locator("#pagination-single")).toHaveText("第 1 页");
+  await expect(page.locator("#pagination-of")).toHaveText("页 / 共 1 页");
+  await expect(page.locator("#pagination-split")).toHaveText("共 1 页");
+  const translatedPageTextNodes = await page.locator("#pagination-page").evaluate((node) => [...node.childNodes].filter((child) => child.nodeType === 3).map((child) => child.nodeValue.trim()).filter(Boolean));
+  assert.deepEqual(pageTextNodes, ["Page"]);
+  assert.deepEqual(translatedPageTextNodes, ["第"]);
+  assert.equal(await page.locator("#page-input").inputValue(), "1");
+  await expect(page.locator("#composer-placeholder")).toHaveText("搜索 — 例如：level:ERROR, -env:dev, latency:>2, scores.accuracy:>0.8");
+  await expect(page.locator("#composer-placeholder")).toHaveAttribute("title", "搜索 — 例如：level:ERROR, -env:dev, latency:>2, scores.accuracy:>0.8");
+  await expect(page.locator("#query-editor")).toHaveText("Traffic");
+  await expect(page.locator("#query-editor")).toHaveAttribute("aria-label", "Search");
+  await expect(page.locator("#filters-search")).toHaveAttribute("placeholder", "搜索筛选条件");
+  assert.equal(await page.locator("#filters-search").inputValue(), "Save");
+  await expect(page.locator("#outside-rows")).toHaveText("Rows per page");
+  await expect(page.locator("#outside-of")).toHaveText("of 1");
+  assert.deepEqual(await snapshot(protectedSelector), protectedBefore, "plain font-mono spans, generic paragraphs and non-pagination text stay English");
+  await setEnabled(false);
+  assert.deepEqual(await snapshot(changedSelector), changedBefore, "restore returns all labels, placeholders and title attributes");
+  assert.deepEqual(await snapshot(protectedSelector), protectedBefore);
+  assert.equal(await page.locator("#page-input").inputValue(), "1");
+  assert.equal(await page.locator("#filters-search").inputValue(), "Save");
+});
+
+
+
+test("SplashScreen onboarding pages and Topics empty-state copy translate static product text only, then restore", { timeout: 30000 }, async (t) => {
+  const { page, setEnabled } = await fixture(t, [
+    "<main>",
+    "<div id=\"skills-onboarding\" class=\"flex w-full justify-center\"><div class=\"flex w-full max-w-4xl flex-col items-center p-8\">",
+    "<div class=\"mb-6 text-center\"><h2>Catch issues before they impact your users</h2><div class=\"text-muted-foreground text-base\">Get notified when cost, quality, latency, or other key metrics move outside of expected ranges.</div></div>",
+    "<div id=\"fallback-title\"><h3>Manage Skills</h3><div>Create a new skill directly in the Langfuse UI, upload existing skill files, or push skills from your repository with the CLI.</div><a href=\"https://langfuse.com/docs/skills\">Read the guide</a></div>",
+    "<div id=\"value-cards\"><div class=\"rounded border\"><h3>Version and iterate</h3><p>Save changes as immutable versions and use labels to control which version your agents receive.</p></div><div><h3>Use via CLI or SDK</h3><p>Install skills into your agent's skills directory with the CLI or fetch them with the Langfuse SDK.</p></div></div>",
+    "<button type=\"button\">Learn More</button>",
+    "</div></div>",
+    "<section id=\"topics-empty\"><div class=\"flex flex-col items-center gap-2 text-center\"><h2>Topics</h2><p class=\"text-muted-foreground max-w-100 text-base text-pretty\">Every trace is labeled by intent, sentiment, outcome and issues, so recurring patterns surface on their own.</p></div></section>",
+    "<section id=\"outside-user-copy\"><h2>My private heading</h2><p id=\"plain-user-paragraph\">Catch issues before they impact your users</p><a id=\"plain-user-link\" href=\"https://langfuse.com/docs/skills\">Read the guide</a></section>",
+    "<article class=\"markdown\"><p id=\"markdown-topic\" class=\"text-pretty text-muted-foreground max-w-100\">Every trace is labeled by intent, sentiment, outcome and issues, so recurring patterns surface on their own.</p></article>",
+    "</main>",
+  ].join(""));
+  const protectedBefore = await page.locator("#outside-user-copy, .markdown").evaluateAll((nodes) => nodes.map((node) => node.outerHTML));
+  await setEnabled(true);
+  await expect(page.locator("#skills-onboarding h2")).toHaveText("在问题影响用户之前及时发现");
+  await expect(page.locator("#skills-onboarding .text-base")).toHaveText("当费用、质量、延迟或其他关键指标偏离预期范围时接收通知。");
+  await expect(page.locator("#fallback-title h3")).toHaveText("管理技能");
+  await expect(page.locator("#fallback-title div")).toHaveText("直接在 Langfuse 界面中新建技能、上传现有技能文件，或通过 CLI 从代码仓库推送技能。");
+  await expect(page.locator("#fallback-title a")).toHaveText("阅读指南");
+  await expect(page.locator("#value-cards h3").nth(0)).toHaveText("版本管理与迭代");
+  await expect(page.locator("#value-cards p").nth(0)).toHaveText("将变更保存为不可变版本，并使用标签控制智能体接收的版本。");
+  await expect(page.locator("#value-cards h3").nth(1)).toHaveText("通过 CLI 或 SDK 使用");
+  await expect(page.locator("#value-cards p").nth(1)).toHaveText("使用 CLI 将技能安装到智能体的技能目录，或通过 Langfuse SDK 获取技能。");
+  await expect(page.locator("#skills-onboarding button")).toHaveText("了解更多");
+  await expect(page.locator("#topics-empty p")).toHaveText("每条调用链都会按意图、情感、结果和问题打上标签，让重复出现的模式自然浮现。");
+  await expect(page.locator("#plain-user-paragraph")).toHaveText("Catch issues before they impact your users");
+  await expect(page.locator("#plain-user-link")).toHaveText("Read the guide");
+  await expect(page.locator("#markdown-topic")).toHaveText("Every trace is labeled by intent, sentiment, outcome and issues, so recurring patterns surface on their own.");
+  assert.deepEqual(await page.locator("#outside-user-copy, .markdown").evaluateAll((nodes) => nodes.map((node) => node.outerHTML)), protectedBefore);
+  await setEnabled(false);
+  await expect(page.locator("#skills-onboarding h2")).toHaveText("Catch issues before they impact your users");
+  await expect(page.locator("#skills-onboarding .text-base")).toHaveText("Get notified when cost, quality, latency, or other key metrics move outside of expected ranges.");
+  await expect(page.locator("#topics-empty p")).toHaveText("Every trace is labeled by intent, sentiment, outcome and issues, so recurring patterns surface on their own.");
+  assert.deepEqual(await page.locator("#outside-user-copy, .markdown").evaluateAll((nodes) => nodes.map((node) => node.outerHTML)), protectedBefore);
+});
+
+test("scoped dropdowns, tooltips, status empties, table empty, dynamic search/filter hints and date presets translate; other user options stay English", { timeout: 30000 }, async (t) => {
+  const { page, setEnabled } = await fixture(t, [
+    "<main>",
+    "<div id=\"home-select-shell\">",
+    "<button role=\"combobox\" aria-label=\"Home dashboard\" aria-controls=\"dash-list\" aria-expanded=\"true\">Langfuse Cost Dashboard</button>",
+    "<input placeholder=\"Search dashboards...\" aria-label=\"Search dashboards\">",
+    "<div id=\"dash-list\" cmdk-list=\"\"><div cmdk-group-heading=\"\">Langfuse-maintained</div><div role=\"option\" cmdk-item=\"\"><span>Langfuse Cost Dashboard</span><span title=\"default\">default</span></div><div cmdk-empty=\"\">No dashboards found</div></div>",
+    "</div>",
+    "<div id=\"other-select\"><button role=\"combobox\" aria-label=\"Model\" aria-controls=\"model-list\">Model</button><div id=\"model-list\" cmdk-list=\"\"><div role=\"option\" cmdk-item=\"\"><span>Langfuse Cost Dashboard</span><span>Production</span></div></div></div>",
+    "<div id=\"tooltip\" role=\"tooltip\">Background migration running</div>",
+    "<span id=\"version-dot\" role=\"img\" aria-label=\"Update available\"></span>",
+    "<div role=\"menu\"><div id=\"menu-empty\" role=\"status\">No project found.</div></div>",
+    "<div id=\"toast-status\" role=\"status\">No project found.</div>",
+    "<nav><a id=\"release-link\" href=\"https://github.com/langfuse/langfuse/releases\">Releases</a><a href=\"https://cloud.langfuse.com/project/fixture/traces\"><span id=\"nav-title\" title=\"Releases\">Releases</span></a></nav>",
+    "<div id=\"table-wrap\"><table><tbody><tr><td colspan=\"2\"><div id=\"table-empty\" class=\"text-muted-foreground pointer-events-none absolute\">No results.</div></td></tr><tr><td><span id=\"cell-data\">No results.</span></td></tr></tbody></table></div>",
+    "<div id=\"filter-panel\"><p id=\"no-filter-match\" class=\"text-muted-foreground text-xs\">No filters match &quot;bad query&quot;</p><p id=\"unrelated-small\" class=\"text-muted-foreground text-xs\">No filters match nothing</p></div>",
+    "<div data-testid=\"search-bar\"><div id=\"dynamic-search-placeholder\" class=\"text-muted-foreground pointer-events-none absolute top-1/2 left-2.75 -translate-y-1/2 truncate font-mono text-xs\" title=\"Search — e.g. name:gpt-4o, level:ERROR\">Search — e.g. name:gpt-4o, level:ERROR</div><div contenteditable=\"true\" role=\"combobox\" class=\"ph-no-capture\">name:gpt-4o</div></div>",
+    "<div id=\"playground-window-count\"><button type=\"button\">1 window</button></div>",
+    "<div data-radix-popper-content-wrapper=\"\"><div id=\"date-popover\"><div class=\"p-1\"><div aria-disabled=\"false\" class=\"flex items-center gap-2 rounded px-2 py-1.5 text-sm\"><span>Past 1 day</span></div><div aria-disabled=\"false\" class=\"flex items-center gap-2 rounded px-2 py-1.5 text-sm\"><span>Select from calendar</span></div></div></div></div>",
+    "</main>",
+  ].join(""));
+  const untouched = "#other-select [cmdk-item] span, #toast-status, #cell-data, #unrelated-small, #dynamic-search-placeholder + div";
+  const before = await page.locator(untouched).evaluateAll((nodes) => nodes.map((node) => node.outerHTML));
+  await setEnabled(true);
+  await expect(page.locator("#home-select-shell > button")).toHaveAttribute("aria-label", "首页仪表盘");
+  await expect(page.locator("#home-select-shell > input")).toHaveAttribute("placeholder", "搜索仪表盘…");
+  await expect(page.locator("[cmdk-group-heading]")).toHaveText("Langfuse 官方维护");
+  await expect(page.locator("#dash-list [cmdk-item] span").first()).toHaveText("Langfuse 费用仪表盘");
+  await expect(page.locator("#dash-list [cmdk-item] span").last()).toHaveAttribute("title", "默认");
+  await expect(page.locator("#dash-list [cmdk-empty]")).toHaveText("未找到仪表盘");
+  await expect(page.locator("#other-select [cmdk-item] span").first()).toHaveText("Langfuse Cost Dashboard");
+  await expect(page.locator("#other-select [cmdk-item] span").last()).toHaveText("Production");
+  await expect(page.locator("#tooltip")).toHaveText("后台迁移运行中");
+  await expect(page.locator("#version-dot")).toHaveAttribute("aria-label", "有可用更新");
+  await expect(page.locator("#menu-empty")).toHaveText("未找到项目。");
+  await expect(page.locator("#toast-status")).toHaveText("No project found.");
+  await expect(page.locator("#release-link")).toHaveText("版本发布");
+  await expect(page.locator("#nav-title")).toHaveAttribute("title", "版本发布");
+  await expect(page.locator("#table-empty")).toHaveText("没有结果。");
+  await expect(page.locator("#cell-data")).toHaveText("No results.");
+  await expect(page.locator("#no-filter-match")).toHaveText("没有匹配“bad query”的筛选条件");
+  await expect(page.locator("#unrelated-small")).toHaveText("No filters match nothing");
+  await expect(page.locator("#dynamic-search-placeholder")).toHaveText("搜索 — 例如：name:gpt-4o, level:ERROR");
+  await expect(page.locator("#dynamic-search-placeholder")).toHaveAttribute("title", "搜索 — 例如：name:gpt-4o, level:ERROR");
+  await expect(page.locator("#playground-window-count button")).toHaveText("1 个窗口");
+  await expect(page.locator("#date-popover span").nth(0)).toHaveText("过去 1 天");
+  await expect(page.locator("#date-popover span").nth(1)).toHaveText("从日历中选择");
+  assert.deepEqual(await page.locator(untouched).evaluateAll((nodes) => nodes.map((node) => node.outerHTML)), before);
+  await setEnabled(false);
+  await expect(page.locator("#home-select-shell > button")).toHaveText("Langfuse Cost Dashboard");
+  await expect(page.locator("#date-popover span").nth(0)).toHaveText("Past 1 day");
+  await expect(page.locator("#table-empty")).toHaveText("No results.");
+});
+
+test("Playground popover/dialog text and user tools, metric empties, settings rows, public sharing and gateway notice translate within narrow scopes", { timeout: 30000 }, async (t) => {
+  const { page, setEnabled } = await fixture(t, [
+    "<main>",
+    "<div id=\"pg-labels\"><p class=\"font-bold\">Model</p><p class=\"flex-1 text-xs font-bold\">Output</p><button type=\"button\"><p>Message</p></button><button type=\"button\"><p>Submit</p></button></div>",
+    "<div id=\"pg-window\" class=\"text-muted-foreground hidden items-center gap-2 text-sm md:flex\"><span class=\"whitespace-nowrap\">1 window</span></div>",
+    "<div id=\"pg-editor\" class=\"cm-editor\"><div class=\"cm-placeholder\" id=\"editor-placeholder\">Enter a system message here.</div><div class=\"cm-line\" id=\"editor-user-text\">Enter a system message here.</div></div>",
+    "<div id=\"tool-popover\" data-radix-popper-content-wrapper=\"\"><div><h4 class=\"mb-1 text-sm font-bold\">Tools</h4><p class=\"text-muted-foreground text-xs\">Configure tools for your model to use.</p><div id=\"user-tool-name\" class=\"truncate font-bold\" title=\"Search\">Search</div><div id=\"user-tool-desc\" class=\"text-muted-foreground line-clamp-1 text-xs\">Output</div><div cmdk-empty=\"\">No tools found.</div></div></div>",
+    "<div id=\"tool-dialog\" role=\"dialog\"><h2>Create LLM Tool</h2><p class=\"text-muted-foreground text-sm\">Define the structure of your tool parameters using JSON Schema format.</p><input id=\"tool-name-input\" placeholder=\"e.g., get_weather\" value=\"Search\"><div id=\"dialog-user-name\">Message</div></div>",
+    "<div id=\"metric-msg\" class=\"text-muted-foreground flex h-full items-center justify-center text-sm\">No experiments in view</div>",
+    "<div id=\"facet-empty\" class=\"text-muted-foreground px-2 py-1 text-xs\">No options found</div>",
+    "<div id=\"settings-labels\"><span class=\"text-foreground flex h-8 items-center px-2 text-xs font-bold\">Org Settings</span><span class=\"text-foreground flex h-8 items-center gap-2 px-2 text-xs font-bold\">Account Settings</span></div>",
+    "<div id=\"danger-row\" class=\"flex items-center justify-between gap-4 border-b p-3 last:border-b-0\"><div><h4 class=\"font-bold\">Delete this project</h4><p class=\"text-sm\">Once you delete a project, there is no going back. Deletion time scales with project size and can take multiple days for very large projects.</p></div></div>",
+    "<div id=\"ai-row\" class=\"flex flex-row items-center justify-between gap-4\"><div class=\"flex flex-col gap-1\"><h4 class=\"font-bold\">AI Features</h4><p class=\"text-sm\">This setting applies to all users and projects. When enabled, Halo can send relevant project data to the model provider configured by your instance administrator.</p></div></div>",
+    "<div id=\"sharing-switch\"><label><span class=\"text-muted-foreground min-w-0 text-sm leading-5\">Members can share traces and sessions with anyone who has the link. Turning this off requires an Enterprise license.</span></label><h3>Public sharing</h3></div>",
+    "<section id=\"gateway\"><div class=\"flex flex-col items-center gap-3 text-center\"><p class=\"text-foreground-secondary max-w-lg text-base\">On self-hosted Langfuse, the AI Gateway runs as a separate service. Deploy it next to your Langfuse instance to configure provider connections, models and gateway keys.</p><a href=\"https://langfuse.com/self-hosting/configuration/ai-gateway\">Self-hosting guide</a></div></section>",
+    "</main>",
+  ].join(""), { url: "https://cloud.langfuse.com/project/fixture/playground" });
+  const untouched = "#user-tool-name, #user-tool-desc, #dialog-user-name, #editor-user-text";
+  const before = await page.locator(untouched).evaluateAll((nodes) => nodes.map((node) => node.outerHTML));
+  await setEnabled(true);
+  await expect(page.locator("#pg-labels p").nth(0)).toHaveText("模型");
+  await expect(page.locator("#pg-labels p").nth(1)).toHaveText("输出");
+  await expect(page.locator("#pg-labels button").nth(0)).toHaveText("消息");
+  await expect(page.locator("#pg-labels button").nth(1)).toHaveText("提交");
+  await expect(page.locator("#pg-window span")).toHaveText("1 个窗口");
+  await expect(page.locator("#editor-placeholder")).toHaveText("在此输入系统消息。");
+  await expect(page.locator("#editor-user-text")).toHaveText("Enter a system message here.");
+  await expect(page.locator("#tool-popover h4")).toHaveText("工具");
+  await expect(page.locator("#tool-popover p")).toHaveText("配置模型可使用的工具。");
+  await expect(page.locator("#tool-popover [cmdk-empty]")).toHaveText("未找到工具。");
+  await expect(page.locator("#tool-dialog h2")).toHaveText("创建 LLM 工具");
+  await expect(page.locator("#tool-dialog p")).toHaveText("使用 JSON Schema 格式定义工具参数的结构。");
+  await expect(page.locator("#tool-name-input")).toHaveAttribute("placeholder", "例如 get_weather");
+  await expect(page.locator("#tool-name-input")).toHaveValue("Search");
+  await expect(page.locator("#metric-msg")).toHaveText("当前视图没有实验");
+  await expect(page.locator("#facet-empty")).toHaveText("未找到选项");
+  await expect(page.locator("#settings-labels span").nth(0)).toHaveText("组织设置");
+  await expect(page.locator("#settings-labels span").nth(1)).toHaveText("账号设置");
+  await expect(page.locator("#danger-row h4")).toHaveText("删除此项目");
+  await expect(page.locator("#danger-row p")).toContainText("项目一旦删除将无法恢复。");
+  await expect(page.locator("#ai-row h4")).toHaveText("AI 功能");
+  await expect(page.locator("#ai-row p")).toContainText("此设置适用于所有用户和项目。");
+  await expect(page.locator("#sharing-switch h3")).toHaveText("公开分享");
+  await expect(page.locator("#sharing-switch label span")).toContainText("成员可以与任何拥有链接的人分享调用链和会话。");
+  await expect(page.locator("#gateway p")).toContainText("在自托管的 Langfuse 上，AI 网关作为独立服务运行。");
+  await expect(page.locator("#gateway a")).toHaveText("自托管指南");
+  assert.deepEqual(await page.locator(untouched).evaluateAll((nodes) => nodes.map((node) => node.outerHTML)), before);
+  await setEnabled(false);
+  await expect(page.locator("#pg-labels p").nth(0)).toHaveText("Model");
+  await expect(page.locator("#editor-placeholder")).toHaveText("Enter a system message here.");
+  await expect(page.locator("#danger-row h4")).toHaveText("Delete this project");
+});

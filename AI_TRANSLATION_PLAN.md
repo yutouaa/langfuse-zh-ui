@@ -153,3 +153,41 @@ npm run build
 - 4.98 其余页面文案：langfuse-web/src/features/ 对应 feature 目录下的生产 tsx（排除 .stories.tsx、.clienttest.tsx、__tests__）
 
 以上快照只包含 Langfuse v4.98.0 的 web/src 核心 MIT 部分。若某些常量来自未包含的 workspace 包（如 @langfuse/shared），请以该 tag 的官方仓库为准，不要凭记忆补造原文。
+
+## 9. 0.3.0 交付记录（2026-12-26）
+
+### 9.1 本轮新增能力
+
+- **记住站点默认中文**：首点启用时只请求当前站点 origin 的 optional host permission，并用 `chrome.scripting.registerContentScripts` 注册按 origin 隔离、`persistAcrossSessions: true` 的动态脚本（`dictionary.js` + `translate.js` + `autostart.js`）；后续刷新/重新进入由 `autostart.js` 自动调用 `setEnabled(true)`。恢复英文注销动态脚本并移除权限。manifest 仍无静态 `content_scripts`，必需权限仅 `activeTab`、`scripting`；拒绝授权时降级为单次启用并提示。
+- **补漏翻（词典 3057 → 3410）**：全部 36 个官方内置 widget 标题/描述（72 字段）、4 个官方 curated dashboards 名称/描述、Home 仪表盘选择器、分页拆分节点、Env 前缀、搜索动态占位前缀、过滤空结果、tooltip/状态空态、表格空态、日期范围预设、入门空态/SplashScreen、Topics 空态、Evaluators 推荐卡片、Playground/设置/Gateway 静态说明等。
+- **窄作用域与负向保护**：保留 td/code/pre/输入值/用户选项等保护；仅精确字典命中时翻译。官方 Home 选择器按 combobox `aria-controls` + `aria-label` 限定；dialog 仅标题与说明段落，popover 仅 h4/h5/p（工具名/描述 div 不翻）；表格空态仅绝对定位空结果盒；Playground 只放行特定标签及 `.cm-placeholder`；设置只放行结构明确的设置行/说明 span。新增负向测试覆盖其他下拉选项、用户工具名/描述、用户编辑器文本、普通 td 等。
+
+### 9.2 自动化与真实浏览器验收
+
+- `npm test`：88/88 通过（原 26 条基线 + 新增/扩展 62 条），`node --check` 全部通过。
+- `npm run build`：生成 `dist/langfuse-zh-ui-0.3.0.zip`，9 个文件，ZIP 完整性校验通过。版本号 package/lock/manifest/ci.yml 统一 0.3.0。
+- 真实 Chrome（用户已登录实例 idc-langfuse.changdu.vip，4.98.0）：未打包扩展 reload 后，在弹窗点击「切换为中文」，页面侧栏/筛选/时间范围/官方 Home 仪表盘部分文案变为中文；**整页刷新后未再点击扩展，页面仍自动中文**，确认记住默认生效。最后一轮构建重载后重新点击启用，弹窗显示「中文已启用，并已记住此站点默认中文。」。
+- 真实页面历史走查：Home、Tracing、Dashboards、Sessions、Users、Topics、Alerts、Skills、Prompts、Playground、Scores、Evaluators、Annotation、Datasets、Experiments、AI Gateway、Settings 等的侧栏、表头、筛选/分页/Env/搜索占位已中文；空状态与 Cost 仪表盘模板当时仍英文，已在本轮按源码补齐。最终一轮新增词典的实时逐项截图复核因 Chrome 窗口被切到后台未能完成，报告中明确标为待用户刷新确认。
+
+### 9.3 子代理审计产物（仅本地 `.work/`，不提交）
+
+- `.work/audit-home-dashboard.json`：计入最终词典 3385 条的快照下，166 条官方仪表盘/选择器文案全部已有键；指出 TimeRange 预设 span、` (Langfuse Maintained)` 拼接标题、Home dashboard aria-label 与 popover 放宽风险。
+- `.work/audit-onboarding.json`：120 条 findings；发现 `Track skill usage` 译文与既有词典不一致（已统一为「跟踪技能使用情况」）、`Open in Cursor` 为不可达复合节点、EvaluatorsEmptyState/FeatureEmptyState 需窄 scope；相关遗漏词条已补。
+- `.work/audit-nav-controls.json`：87 条；外链 allowlist、tooltip/role=status/role=img、表格空态、动态搜索占位、日期菜单、批量选择/视图预览等；高价值项已实现，批量选择与视图预览仍属边界。
+- `.work/audit-playground-settings.json`：63 条；已实现按钮内 p、Model/Output、MetricStripMessage、Dataset ID、No options found、CodeMirror placeholder、Settings 侧栏/设置行/Public sharing、Gateway 自托管文案；并据其风险提示收紧 dialog/popover（工具名/描述等用户数据不翻）。
+
+### 9.4 仍未完成/保留边界
+
+- 含动态名称插值的重命名说明、Topics 分步向导、批量选择提示、保存视图预览、`No experiments started…` 等未做逐条模板；多数通用 select/筛选复杂编辑器、toast/错误及自定义实体名称按设计保留英文。
+- 详情页 `name + " (Langfuse Maintained)"` 拼接标题、Sonner 错误通知等未单独处理。
+- 克隆项目仪表盘沿用 `langfuse-chart-*` placement 前缀，理论上可能命中官方模板词条；如需只限官方 dashboard 需按 owner/id allowlist 进一步收紧（未在本轮改动）。
+
+### 9.5 复现命令
+
+```sh
+cd C:/Users/yuqingxiang/Desktop/langfuse-zh-ui
+npm test
+npm run build
+```
+
+真实 Chrome 重载：`chrome://extensions` → Langfuse 中文界面「重新加载」→ 回到 Langfuse 刷新（已记住默认时无需再点击；本轮开发重载后若丢失注册，点一次「切换为中文」即可重新记住）。
