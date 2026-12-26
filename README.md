@@ -2,7 +2,9 @@
 
 给官方 Langfuse 加一层离线简体中文界面。无需重建 Docker 镜像，也无需迁移数据库。
 
-这是独立社区浏览器扩展，与 Langfuse 官方无隶属关系。首版面向 **Langfuse 4.70.0** 的常用界面，**不是全站完整汉化**。
+这是独立社区浏览器扩展，与 Langfuse 官方无隶属关系。当前 0.1.0 面向 **Langfuse 4.70.0** 的常用界面，**不是全站完整汉化**；**Langfuse 4.98.0 适配尚未开始**。
+
+> 4.98.0 适配交接：执行计划见 [AI_TRANSLATION_PLAN.md](AI_TRANSLATION_PLAN.md)，只读前端参考源码见 [langfuse-web/](langfuse-web/)。
 
 ![Langfuse 4.70.0 登录页中文实测](docs/login-zh.png)
 
