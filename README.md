@@ -40,7 +40,7 @@ Codex 等应用内嵌浏览器未验证扩展安装能力，请用 Chrome 或 Ed
 
 ## 开发
 
-需要 Node.js 22+ 和 `zip`。
+当前本地工作副本位于桌面：`%USERPROFILE%\Desktop\langfuse-zh-ui`（Windows，2026-12-26 从默认工作区迁移）。需要 Node.js 22+ 和 `zip`。
 
 ```sh
 npm ci

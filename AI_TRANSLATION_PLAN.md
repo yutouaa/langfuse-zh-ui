@@ -3,6 +3,7 @@
 - 交接日期：2026-12-26
 - 目标仓库：https://github.com/yutouaa/langfuse-zh-ui （fork 自 zleo-ai/langfuse-zh-ui）
 - 上游原仓库：https://github.com/zleo-ai/langfuse-zh-ui
+- 本地工作副本：%USERPROFILE%\Desktop\langfuse-zh-ui（Windows；2026-12-26 从默认工作区迁移至桌面）
 - 适配目标：Langfuse v4.98.0 的 Web 常用界面
 - 参考前端源码：仓库内 langfuse-web/ （Langfuse v4.98.0，commit 9daae4bb4893b22f439e56bfd6fcc8858b2c077c）
 - 当前状态：扩展仍是上游 0.1.0，原版面向 Langfuse 4.70.0；**4.98.0 适配代码、词典和测试尚未修改**。在本次环境里，上游原版基线 26/26 测试通过。
