@@ -21,6 +21,8 @@
 
 点击「恢复英文」会立即恢复当前页并取消该站点的默认中文（同时撤销该站点权限）。若未允许站点权限，则只能本次启用，弹窗会明确提示。Codex 等应用内嵌浏览器未验证扩展安装能力，请用 Chrome 或 Edge；Firefox 与 Safari 未测试。
 
+**让 AI 助手直接帮同事安装**：把 `langfuse-zh-ui-0.3.0-ai.zip` 发给同事，让同事对能操作电脑的 AI 助手说「请阅读压缩包里的 `AI_INSTALL.md`，按说明安装并配置好」。该 AI 包与普通包扩展文件完全相同，另含给 AI 的分步安装/权限处理/验收/排错说明 `AI_INSTALL.md` 和文件校验清单 `SHA256SUMS.txt`（11 个文件）。说明源文件见 [AI_INSTALL.md](AI_INSTALL.md)。
+
 ## 覆盖范围（0.3.0 / Langfuse 4.98.0）
 
 - 登录、注册、重置密码、组织与项目入口；侧栏分组/导航，以及账户、版本、文档菜单。
@@ -61,7 +63,7 @@ npm test
 npm run build
 ```
 
-也可以用已有 Chrome 运行测试：`CHROME_PATH=/path/to/chrome npm test`。输出目录为 `dist/langfuse-zh-ui/`，安装包为 `dist/langfuse-zh-ui-0.3.0.zip`（9 个文件：扩展脚本/弹窗/词典、`autostart.js`、README、LICENSE）。版本号统一取自 `package.json`，构建脚本校验 `extension/manifest.json` 与之一致。
+也可以用已有 Chrome 运行测试：`CHROME_PATH=/path/to/chrome npm test`。输出目录为 `dist/langfuse-zh-ui/`，普通安装包为 `dist/langfuse-zh-ui-0.3.0.zip`（9 个文件：扩展脚本/弹窗/词典、`autostart.js`、README、LICENSE）。同时生成 AI 分发包 `dist/langfuse-zh-ui-0.3.0-ai.zip`（11 个文件：以上 9 个 + `AI_INSTALL.md` + `SHA256SUMS.txt`）。版本号统一取自 `package.json`，构建脚本校验 `extension/manifest.json` 与之一致。
 
 当前 `npm test` 包含 **88** 条 Playwright 离线浏览器回归（合成 fixtures，不连真实 Langfuse 服务）。覆盖：输入/保护/恢复/无关站点、4.98 路由与详情保护、侧栏分组、API Keys/Model Definitions、日期范围/表格/分页、合并词典语义、官方仪表盘静态文案、真实 data-table 的筛选/Env/搜索占位/分页、SplashScreen 入门空态与 Topics、主页选择器/时间预设/动态搜索与筛选空态/tooltip/表格空态、Playground/Settings/用户工具名保护等。
 
@@ -70,6 +72,7 @@ npm run build
 ### 验证状态
 
 - 2026-12-26：`npm test` **88/88** 通过；`npm run build` 生成 `dist/langfuse-zh-ui-0.3.0.zip`（9 个文件，ZIP 完整性校验通过）。
+- 2026-12-28：新增 AI 分发包 `dist/langfuse-zh-ui-0.3.0-ai.zip`（11 个文件）及 [AI_INSTALL.md](AI_INSTALL.md)；ZIP 完整性和解压后 SHA-256 清单校验通过。
 - 源码审计：v4.98.0 官方评测模板/仪表盘目录、SplashScreen/空状态、Design System 弹层/对话框、Settings、AI Gateway、Playground、Experiments 等逐组件核对。审计报告保留在本地 `.work/audit-*.json`（不提交，含内部页面路径但不含用户数据）。
 - **真实实例实测（2026-12-26，目标登录实例 `idc-langfuse.changdu.vip`，已登录的真实 Chrome，v4.98.0）**：
   - 在真实 Chrome 中加载构建后的 `dist/langfuse-zh-ui/`，点击扩展弹窗「切换为中文」，弹窗确认「中文已启用，并已记住此站点默认中文。」；首页由英文变为中文（侧栏、分组、导航、环境/全部环境、筛选条件、过去 1 天、仪表盘默认/设为默认等）。

@@ -2,6 +2,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
+const crypto = require("node:crypto");
 const { execFileSync } = require("node:child_process");
 const root = path.resolve(__dirname, "..");
 const { version } = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
@@ -20,7 +21,7 @@ if (fs.existsSync(archive)) fs.unlinkSync(archive);
 
 // The CI image ships Info-ZIP. Local Windows checkouts often do not, so fall
 // back to a tiny dependency-free ZIP writer (deflate + central directory).
-function writeZipFallback() {
+function writeZipFallback(targetArchive, dir, names) {
   const crcTable = new Int32Array(256);
   for (let n = 0; n < 256; n++) {
     let c = n;
@@ -40,8 +41,8 @@ function writeZipFallback() {
   const local = [];
   const central = [];
   let offset = 0;
-  for (const name of packaged) {
-    const data = fs.readFileSync(path.join(out, name));
+  for (const name of names) {
+    const data = fs.readFileSync(path.join(dir, name));
     const compressed = zlib.deflateRawSync(data, { level: 9 });
     const nameBuf = Buffer.from(name, "utf8");
     const crc = crc32(data);
@@ -52,13 +53,40 @@ function writeZipFallback() {
   }
   const centralBuf = Buffer.concat(central);
   const eocd = Buffer.concat([u32(0x06054b50), u16(0), u16(0), u16(packaged.length), u16(packaged.length), u32(centralBuf.length), u32(offset), u16(0)]);
-  fs.writeFileSync(archive, Buffer.concat([...local, centralBuf, eocd]));
+  fs.writeFileSync(targetArchive, Buffer.concat([...local, centralBuf, eocd]));
 }
 
-try {
-  execFileSync("zip", ["-q", archive, ...packaged], { cwd: out });
-} catch (error) {
-  if (error.code !== "ENOENT") throw error;
-  writeZipFallback();
+function writeZip(targetArchive, dir, names) {
+  try {
+    execFileSync("zip", ["-q", targetArchive, ...names], { cwd: dir });
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    writeZipFallback(targetArchive, dir, names);
+  }
 }
+
+writeZip(archive, out, packaged);
+
+// AI 分发包：包含同一份扩展文件，以及给 AI 助手看的安装说明和文件校验清单。
+const aiInstallDoc = path.join(root, "AI_INSTALL.md");
+if (!fs.existsSync(aiInstallDoc)) throw new Error("AI_INSTALL.md is required for the AI bundle");
+const aiOut = path.join(root, "dist", `langfuse-zh-ui-${version}-ai`);
+const aiArchive = path.join(root, "dist", `langfuse-zh-ui-${version}-ai.zip`);
+fs.rmSync(aiOut, { recursive: true, force: true });
+fs.mkdirSync(aiOut, { recursive: true });
+for (const name of packaged) fs.copyFileSync(path.join(out, name), path.join(aiOut, name));
+fs.copyFileSync(aiInstallDoc, path.join(aiOut, "AI_INSTALL.md"));
+const hashedFiles = [...packaged, "AI_INSTALL.md"].sort();
+const checksumLines = hashedFiles.map((name) => {
+  const digest = crypto.createHash("sha256").update(fs.readFileSync(path.join(aiOut, name))).digest("hex");
+  return `${digest}  ${name}`;
+});
+fs.writeFileSync(path.join(aiOut, "SHA256SUMS.txt"), checksumLines.join("\n") + "\n");
+const aiFiles = [...packaged, "AI_INSTALL.md", "SHA256SUMS.txt"];
+if (fs.existsSync(aiArchive)) fs.unlinkSync(aiArchive);
+writeZip(aiArchive, aiOut, aiFiles);
+const aiArchiveSha = crypto.createHash("sha256").update(fs.readFileSync(aiArchive)).digest("hex");
+fs.writeFileSync(aiArchive + ".sha256", aiArchiveSha + "  " + path.basename(aiArchive) + "\n");
 console.log(archive);
+console.log(aiArchive);
+console.log(aiArchive + ".sha256");
