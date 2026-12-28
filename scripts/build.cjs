@@ -52,7 +52,7 @@ function writeZipFallback(targetArchive, dir, names) {
     offset += localHeader.length + compressed.length;
   }
   const centralBuf = Buffer.concat(central);
-  const eocd = Buffer.concat([u32(0x06054b50), u16(0), u16(0), u16(packaged.length), u16(packaged.length), u32(centralBuf.length), u32(offset), u16(0)]);
+  const eocd = Buffer.concat([u32(0x06054b50), u16(0), u16(0), u16(names.length), u16(names.length), u32(centralBuf.length), u32(offset), u16(0)]);
   fs.writeFileSync(targetArchive, Buffer.concat([...local, centralBuf, eocd]));
 }
 
